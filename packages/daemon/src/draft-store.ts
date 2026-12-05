@@ -791,6 +791,9 @@ export async function transactDrafts<T>(
   }
 }
 
+/** Fallback cadence, used only when the folder watcher is unavailable. */
+const DRAFT_FALLBACK_POLL_MS = 10_000;
+
 /** Prime and refresh outside every hook/recall path, including external CLI
  * purge/atomic writes. The watcher is local and never keeps the daemon alive. */
 export function startDraftSearchCache(): () => void {
@@ -816,10 +819,15 @@ export function startDraftSearchCache(): () => void {
     });
   };
   refresh();
-  // Folder watchers may coalesce rapid create/delete events. Reconcile only
-  // in the background as well; retrieval itself never probes the file.
-  const timer = setInterval(refresh, 1000);
-  timer.unref();
+  // The folder watcher is the primary signal. Polling is only a fallback for
+  // a watcher that cannot be armed or fails: a 1 s poll re-read and re-hashed
+  // the whole draft DB every second even while idle. Retrieval never probes.
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const pollFallback = () => {
+    if (timer) return;
+    timer = setInterval(refresh, DRAFT_FALLBACK_POLL_MS);
+    timer.unref();
+  };
   try {
     const dbPath = appRecordDatabasePath(path);
     const watcher = watch(dirname(dbPath), { persistent: false }, (_event, name) => {
@@ -836,6 +844,7 @@ export function startDraftSearchCache(): () => void {
     });
     watcher.on("error", () => {
       if (cache?.path === path) cache = undefined;
+      pollFallback();
     });
     return () => {
       stopped = true;
@@ -845,6 +854,7 @@ export function startDraftSearchCache(): () => void {
   } catch {
     // First use before the parent directory exists. Capture also refreshes
     // the cache directly; the background fallback notices external changes.
+    pollFallback();
     return () => {
       stopped = true;
       clearInterval(timer);

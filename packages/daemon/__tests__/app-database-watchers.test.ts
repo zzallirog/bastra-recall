@@ -1,7 +1,7 @@
 import "./tasks-opt-in.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -20,6 +20,38 @@ import {
 } from "../src/draft-store.js";
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("draft cache polls only when its folder watcher cannot be armed", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "draft-cache-tick-"));
+  const previous = process.env.BASTRA_DRAFTS_PATH;
+  const realSetInterval = globalThis.setInterval;
+  const periods: number[] = [];
+  globalThis.setInterval = ((handler: () => void, ms?: number, ...args: unknown[]) => {
+    periods.push(Number(ms));
+    return realSetInterval(handler, ms, ...args);
+  }) as typeof setInterval;
+  let stop: (() => void) | undefined;
+  t.after(() => {
+    globalThis.setInterval = realSetInterval;
+    stop?.();
+    if (previous === undefined) delete process.env.BASTRA_DRAFTS_PATH;
+    else process.env.BASTRA_DRAFTS_PATH = previous;
+  });
+  // Armed watcher: an idle cache must not re-read and re-hash the draft DB on a timer.
+  process.env.BASTRA_DRAFTS_PATH = join(root, "drafts.json");
+  stop = startDraftSearchCache();
+  await delay(50);
+  assert.deepEqual(periods, [], "armed watcher still ticks");
+  stop();
+  stop = undefined;
+  // Unarmed watcher (its directory cannot exist, a plain file sits in the way):
+  // the slow fallback poll is the only timer.
+  await writeFile(join(root, "blocker"), "");
+  process.env.BASTRA_DRAFTS_PATH = join(root, "blocker", "missing", "drafts.json");
+  stop = startDraftSearchCache();
+  assert.equal(periods.length, 1, `expected one fallback timer, got ${periods}`);
+  assert.ok(periods[0]! >= 10_000, `fallback cadence too fast: ${periods[0]} ms`);
+});
 test("task and draft watchers see external DB commits without a read-refresh loop", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "app-db-watch-")),
     path = join(root, "tasks.json"),
