@@ -77,6 +77,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `recall`: the tool schema no longer lists `query` as required, so a batch
   call sends only `queries`; the refusal for sending both now says what to
   send (#1802).
+- Hooks: a `BASTRA_HOOK_TIMEOUT_MS` or `BASTRA_STOP_HOOK_TIMEOUT_MS` above a
+  hook's registered `timeout` no longer gets the hook cancelled by the host.
+  Each client holds its deadline 500 ms under the registration (1,500 ms;
+  2,500 ms for SessionStart and SubagentStart) and answers `{}` itself. A
+  `timeout` raised by hand in the settings file no longer lengthens the
+  deadline past these values.
 
 ## [1.3.0] — 2026-12-03
 

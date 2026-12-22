@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { SESSION_START_BUDGET_MS } from "./hook-budgets.js";
+import { SESSION_REGISTERED_TIMEOUT_MS, SESSION_START_BUDGET_MS, withinRegistration } from "./hook-budgets.js";
 /**
  * bastra-recall session-start hook — THIN CLIENT (#369, the #343 pattern).
  *
@@ -28,7 +28,7 @@ import { registerChatHook } from "./task-chat-registry.js";
 import { emitStdout, exitAfterStdout } from "./hook-stdout.js";
 
 const LANE_BUDGET_MS = envInt("BASTRA_HOOK_TIMEOUT_MS", SESSION_START_BUDGET_MS, "NEXUS_HOOK_TIMEOUT_MS");
-const HOOK_TIMEOUT_MS = LANE_BUDGET_MS + 100;
+const HOOK_TIMEOUT_MS = withinRegistration(LANE_BUDGET_MS + 100, SESSION_REGISTERED_TIMEOUT_MS);
 
 let stdoutEmitted = false;
 function emitOnce(payload: string): void {

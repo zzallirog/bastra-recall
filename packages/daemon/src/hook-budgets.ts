@@ -73,3 +73,19 @@ export const ASSERTION_P90_TARGET_MS = 900;
 
 /** Session restoration includes a fresh kernel and a bounded legacy fallback. */
 export const SESSION_START_BUDGET_MS = 1500;
+
+/**
+ * The `timeout` the installers register for a hook. The host cancels a hook that
+ * reaches it and drops its output, where a client promises `{}` and exit 0.
+ * `BASTRA_HOOK_TIMEOUT_MS` is one value for every lane and does not move the
+ * registration, so each client holds its own deadline under it.
+ */
+const REGISTERED_TIMEOUT_MS = 2000;
+/** SessionStart and SubagentStart, the session events that wait for the daemon. */
+export const SESSION_REGISTERED_TIMEOUT_MS = 3000;
+/** Left for the process start, the kill switch's 50 ms and the failure row. */
+const REGISTRATION_HEADROOM_MS = 500;
+
+export function withinRegistration(budgetMs: number, registeredMs: number = REGISTERED_TIMEOUT_MS): number {
+  return Math.min(budgetMs, registeredMs - REGISTRATION_HEADROOM_MS);
+}
