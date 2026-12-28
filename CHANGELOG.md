@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Embeddings: `BASTRA_VECTOR_DB=1` keeps the vectors as rows of
   `<vault>/.bastra/vectors.db`. A changed memory writes its own row instead of
   both JSON files. `/health` has a new field `vector_store`. Off by default.
+- Embeddings: for a vault in a shared folder. `BASTRA_VECTOR_DB=local` keeps the
+  vector database in the data directory of each machine, and
+  `BASTRA_VECTOR_SHARE=1` lets the machines exchange vectors through
+  append-only journals in `<vault>/.bastra/vector-journal/`, so each text is
+  embedded once. With either, a vault folder that is gone no longer empties the
+  index or holds up the daemon. Off by default.
 - Drafts: `BASTRA_DRAFT_PROMOTE_PROBE=0` skips the dry-run promotion pass while
   automatic promotion is off. On a large vault that pass re-read every note
   after each change. The default is unchanged (#1800, contributed by
