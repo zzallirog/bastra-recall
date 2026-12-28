@@ -10,6 +10,7 @@ import { isMarkdownFile } from "./markdown-file.js";
 import { vaultRootPresent } from "./vault-root-guard.js";
 import { type Memory, parseMemoryWith, NotAMemoryFile } from "./schema.js";
 import { extendsName, isConflictCopyName, type ConflictCopy } from "./sync-conflict.js";
+import { vectorsLocal } from "./vector-store.js";
 
 /**
  * A file could not be READ (ENOENT, EIO, EACCES, an unmaterialised cloud
@@ -238,7 +239,9 @@ export class Vault {
       if (isMarkdownFile(p)) void this.handleAddOrChange(p, "change");
     });
     this.watcher.on("unlink", (p) => {
-      if (isMarkdownFile(p)) this.handleRemove(p);
+      if (!isMarkdownFile(p)) return;
+      if (!vectorsLocal()) this.handleRemove(p);
+      else void this.folderGone().then((gone) => !gone && this.handleRemove(p));
     });
     // #242: FSWatcher is an EventEmitter — an unhandled "error" event kills
     // the process (no uncaughtException handler anywhere in core/daemon).
@@ -289,6 +292,7 @@ export class Vault {
     const pending = new Map(this.unsettledRemovals);
     const BATCH = 32;
     const scan = await this.listMarkdownFiles();
+    if (vectorsLocal() && (await this.folderGone())) scan.unreadable.push(this.root);
     this.unreadablePaths = scan.unreadable;
     const onDisk = new Set(scan.files);
     for (const file of this.unreadableFiles) {
@@ -540,6 +544,14 @@ export class Vault {
     const unreadable: string[] = [];
     await this.walkDir(this.root, files, unreadable);
     return { files, unreadable };
+  }
+
+  /** The vault folder is not there, or is the empty place of a share that is not mounted: no statement about the files. */
+  private folderGone(): Promise<boolean> {
+    return readdir(this.root).then(
+      (entries) => entries.length === 0,
+      () => true
+    );
   }
 
   /**

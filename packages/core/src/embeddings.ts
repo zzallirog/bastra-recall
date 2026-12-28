@@ -5,7 +5,8 @@
  * Provider: aktuell OpenAI text-embedding-3-small (1536 Dim, ~$0.02/1M tok).
  * Vector-Storage: Map<id, Float32Array> in memory + JSON-Persistenz auf Disk
  * (base64-encoded bytes, vault-relativer Pfad `<vault>/.bastra/embeddings.json`),
- * or with BASTRA_VECTOR_DB one SQLite row per memory (vector-store.ts).
+ * or with BASTRA_VECTOR_DB one SQLite row per memory (vector-store.ts). With
+ * BASTRA_VECTOR_SHARE the machines of a shared vault exchange them (vector-journal.ts).
  *
  * Lifecycle:
  * - start(): load() persisted vectors, subscribe to vault events, queue
@@ -16,7 +17,7 @@
  * Bei Fehler (kein API-Key, Network, Provider-Outage) bleibt der Index
  * leer/incomplete; Hybrid-Recall fällt elegant auf reine BM25 zurück.
  */
-import { promises as fs } from "node:fs";
+import { existsSync, promises as fs } from "node:fs";
 import * as path from "node:path";
 import type { Memory } from "./schema.js";
 import type { Vault, VaultEvent } from "./vault.js";
@@ -29,7 +30,8 @@ import type { EmbeddingProvider } from "./embedding-providers.js";
 import { PROVIDER_COLD_LOAD_MS } from "./embedding-providers.js";
 export { OpenAIEmbeddingProvider, OllamaEmbeddingProvider, PROVIDER_COLD_LOAD_MS } from "./embedding-providers.js";
 import { ensureVaultDir } from "./vault-root-guard.js";
-import { moveAside, vectorDbPath, VectorStore } from "./vector-store.js";
+import { VectorJournal } from "./vector-journal.js";
+import { copyVaultDb, localVectorDb, moveAside, vectorDbPath, vectorsShared, VectorStore } from "./vector-store.js";
 export type { EmbeddingProvider, EmbedWithMeta } from "./embedding-providers.js";
 
 // ─── Tunables (env-overridable für load-tests / large-vault-bursts) ──
@@ -97,7 +99,14 @@ export interface EmbeddingRuntimeHealth {
    *  Kante, der Timestamp bleibt die Anzeige. */
   errorCount: number;
   /** Where the vectors are kept, and why the last write did not get there (null = it did). */
-  store?: { kind: "json" | "sqlite"; rows: number; last_error: string | null; last_error_at: string | null };
+  store?: {
+    kind: "json" | "sqlite";
+    rows: number;
+    last_error: string | null;
+    last_error_at: string | null;
+    /** The journals in the shared folder, and why the last exchange with them failed. */
+    share?: ReturnType<VectorJournal["health"]>;
+  };
 }
 
 // ─── Embedding Index ─────────────────────────────────────────────
@@ -110,6 +119,9 @@ export type EmbedListener = (id: string) => void;
 /** Quiet period before the vectors are written. */
 const PERSIST_QUIET_MS = 1_000;
 
+/** Memories in one provider call. */
+const BATCH_SIZE = 50;
+
 /** Pause before a failed write to the vector database is tried again. */
 const PERSIST_RETRY_MS = 5_000;
 
@@ -117,6 +129,10 @@ export class EmbeddingIndex {
   private vectors = new Map<string, Float32Array>();
   /** Set by BASTRA_VECTOR_DB: holds the vectors and their hashes instead of persistPath and the cache file. */
   private readonly store: VectorStore | null;
+  /** The database outside the vault, when the store is that one. */
+  private readonly localDb: string | null;
+  /** Set by BASTRA_VECTOR_SHARE: the vectors of the other machines, and the way of ours to them. */
+  private readonly journal: VectorJournal | null;
   private detach?: () => void;
   private pendingQueue: Set<string> = new Set();
   private processing = false;
@@ -150,8 +166,11 @@ export class EmbeddingIndex {
     private readonly cachePath: string = path.join(path.dirname(persistPath), "embed-cache.json")
   ) {
     this.cache = new EmbedCache(vault.root, cachePath, provider.id, provider.dim);
-    const dbPath = vectorDbPath(persistPath);
-    this.store = dbPath ? new VectorStore(vault.root, dbPath, provider) : null;
+    this.localDb = localVectorDb(vault.root, persistPath);
+    const dbPath = this.localDb ?? vectorDbPath(persistPath);
+    this.store = dbPath ? new VectorStore(vault.root, dbPath, provider, this.localDb !== null) : null;
+    const shared = this.localDb !== null && vectorsShared();
+    this.journal = shared ? new VectorJournal(vault.root, `${this.localDb}.writer`, provider) : null;
   }
 
   /** Lädt persistierte Vectors, subscribed an vault.on, backfillt fehlende. */
@@ -168,7 +187,9 @@ export class EmbeddingIndex {
     // vault filter runs, so they push eligible memories out of the vector
     // top-k, and findSimilarById hands them to the related-enricher as
     // neighbours — which is how dangling related_via edges get written.
-    const orphans = [...this.vectors.keys()].filter((id) => !this.vault.get(id));
+    // A local database outlives a vault folder that is not mounted yet: an empty vault proves no orphans.
+    const known = this.localDb === null || this.vault.list().length > 0;
+    const orphans = known ? [...this.vectors.keys()].filter((id) => !this.vault.get(id)) : [];
     for (const id of orphans) this.vectors.delete(id);
     if (orphans.length > 0) {
       console.error(`[bastra.embeddings] pruned ${orphans.length} orphan vector(s) with no memory in the vault`);
@@ -192,6 +213,8 @@ export class EmbeddingIndex {
       console.error(`[bastra.embeddings] backfilling ${this.pendingQueue.size} memories…`);
       void this.flushQueue();
     }
+    // What the last run could not put into the journal, or had before there was one.
+    if (this.journal) this.schedulePersist();
   }
 
   /**
@@ -217,6 +240,7 @@ export class EmbeddingIndex {
         console.error(`[bastra.embeddings] final persist failed: ${(err as Error).message}`);
       }
     }
+    await this.journal?.idle();
     await this.store
       ?.close()
       .catch((err: unknown) => console.error("[bastra.embeddings] vector database close error:", err));
@@ -379,9 +403,13 @@ export class EmbeddingIndex {
     }
   }
 
-  /** The vectors from the store. An empty one takes over the files used before it; those are then moved aside. */
+  /**
+   * The vectors from the store. An empty one takes over the files used before it; those are then moved aside, but
+   * not by a local one: another machine may use them.
+   */
   private async loadStore(store: VectorStore): Promise<void> {
     try {
+      if (this.localDb && !existsSync(this.persistPath)) await copyVaultDb(this.vault.root, this.localDb);
       this.vectors = await store.load(this.cache);
       if (this.vectors.size === 0) {
         await this.load();
@@ -390,6 +418,7 @@ export class EmbeddingIndex {
         await store.save(this.vectors, this.cache);
       }
       console.error(`[bastra.embeddings] ${this.vectors.size} vectors in the vector database`);
+      if (this.localDb) return;
       for (const file of [this.persistPath, this.cachePath]) await moveAside(file, "pre-db");
     } catch (err) {
       this.noteStoreError(err);
@@ -418,6 +447,7 @@ export class EmbeddingIndex {
         this.noteStoreError(err);
         if (this.detach) this.schedulePersist(PERSIST_RETRY_MS);
       }
+      await this.publish(this.store);
       // A batch that ended after stop() opened the store again.
       if (!this.detach) await this.store.close();
       return;
@@ -444,6 +474,69 @@ export class EmbeddingIndex {
       this.storeError = null;
     } catch (err) {
       this.noteStoreError(err);
+    }
+  }
+
+  /** Gives the other machines what they do not have. One process of this machine does it, the writer of the store. */
+  private async publish(store: VectorStore): Promise<void> {
+    // An empty vault has nothing to give. stop() does not wait for a folder that was gone already.
+    if (!this.journal || !store.owned || this.vault.list().length === 0) return;
+    if (!this.detach && this.journal.health().last_error) return;
+    const live = new Map<string, Float32Array>();
+    for (const [id, vector] of this.vectors) {
+      const hash = this.cache.get(id)?.hash;
+      if (hash) live.set(hash, vector);
+    }
+    const complete = this.pendingQueue.size === 0 && this.inFlight === 0;
+    if (!(await this.journal.publish(live, complete)) && this.detach) this.schedulePersist(PERSIST_RETRY_MS);
+  }
+
+  /** Puts in the vectors that another machine has made. Returns what is left to embed. */
+  private async takeShared<T extends { id: string; hash: string }>(items: T[]): Promise<T[]> {
+    if (!this.journal || items.length === 0) return items;
+    // Counted as under way: the vectors in memory are not complete until this is done.
+    this.inFlight++;
+    const found = await this.journal.take(new Set(items.map(({ hash }) => hash))).finally(() => (this.inFlight -= 1));
+    const taken = items.filter(({ hash }) => found.has(hash));
+    if (taken.length === 0) return items;
+    for (const { id, hash } of taken) {
+      if (!this.vault.get(id)) continue; // removed meanwhile
+      this.vectors.set(id, found.get(hash)!);
+      this.cache.set(id, hash);
+    }
+    this.schedulePersist();
+    this.notifyEmbedded(taken);
+    return items.filter(({ hash }) => !found.has(hash));
+  }
+
+  /**
+   * Before a backfill: one pass over the journals for everything that waits. What is left is embedded in random
+   * order, so that machines started together do not embed the same memories at the same time.
+   */
+  private async takeSharedBacklog(): Promise<void> {
+    if (this.pendingQueue.size <= BATCH_SIZE) return;
+    const waiting = [...this.pendingQueue].flatMap((id) => {
+      const memory = this.vault.get(id);
+      return memory ? [{ id, hash: hashEmbedContent(memory) }] : [];
+    });
+    this.pendingQueue.clear();
+    const isCurrent = ({ id, hash }: { id: string; hash: string }) =>
+      this.cache.isFresh(id, hash) && this.vectors.has(id);
+    this.notifyEmbedded(waiting.filter(isCurrent));
+    const rest = await this.takeShared(waiting.filter((item) => !isCurrent(item)));
+    const order = rest.map(({ id }) => ({ id, at: Math.random() })).sort((a, b) => a.at - b.at);
+    for (const { id } of order) this.pendingQueue.add(id);
+  }
+
+  private notifyEmbedded(items: { id: string }[]): void {
+    for (const { id } of items) {
+      for (const listener of this.embedListeners) {
+        try {
+          listener(id);
+        } catch (err) {
+          console.error("[bastra.embeddings] embed listener error:", err);
+        }
+      }
     }
   }
 
@@ -528,6 +621,7 @@ export class EmbeddingIndex {
         rows: this.store?.rows() ?? this.jsonRows,
         last_error: this.storeError?.message ?? null,
         last_error_at: this.storeError?.at ?? null,
+        ...(this.journal ? { share: this.journal.health() } : {}),
       },
     };
   }
@@ -563,12 +657,13 @@ export class EmbeddingIndex {
     const inFlightBatches = new Set<Promise<void>>();
     let aborted = false;
     try {
+      if (this.journal) await this.takeSharedBacklog();
       while (!aborted && this.pendingQueue.size > 0) {
         // Semaphore: warte bis ein In-Flight-Slot frei wird.
         while (this.inFlight >= MAX_CONCURRENT_BATCHES) {
           await Promise.race(inFlightBatches);
         }
-        const batch = Array.from(this.pendingQueue).slice(0, 50);
+        const batch = Array.from(this.pendingQueue).slice(0, BATCH_SIZE);
         for (const id of batch) this.pendingQueue.delete(id);
         const memories = batch
           .map((id) => ({ id, m: this.vault.get(id) }))
@@ -578,7 +673,7 @@ export class EmbeddingIndex {
         // Content-Hash-Cache: Items rausfiltern deren Hash sich nicht geändert
         // hat UND deren Vector noch in Memory liegt. Wenn der Vector fehlt
         // (z.B. nach Cache-Hit beim Cold-Start ohne Vectors), trotzdem embed.
-        const toEmbed: { id: string; m: Memory; hash: string }[] = [];
+        let toEmbed: { id: string; m: Memory; hash: string }[] = [];
         const skipped: { id: string }[] = [];
         for (const { id, m } of memories) {
           const hash = hashEmbedContent(m);
@@ -592,16 +687,9 @@ export class EmbeddingIndex {
           // Listener trotzdem benachrichtigen — der RelatedEnricher will
           // wissen, dass das Memory "fresh genug" ist, auch wenn wir nicht
           // re-embedded haben.
-          for (const { id } of skipped) {
-            for (const listener of this.embedListeners) {
-              try {
-                listener(id);
-              } catch (err) {
-                console.error("[bastra.embeddings] embed listener error:", err);
-              }
-            }
-          }
+          this.notifyEmbedded(skipped);
         }
+        if (this.journal) toEmbed = await this.takeShared(toEmbed);
         if (toEmbed.length === 0) continue;
 
         const texts = toEmbed.map(({ m }) => buildEmbedText(m));
@@ -625,15 +713,7 @@ export class EmbeddingIndex {
             }
             this.schedulePersist();
             this.saveCache();
-            for (const { id } of toEmbed) {
-              for (const listener of this.embedListeners) {
-                try {
-                  listener(id);
-                } catch (err) {
-                  console.error("[bastra.embeddings] embed listener error:", err);
-                }
-              }
-            }
+            this.notifyEmbedded(toEmbed);
           } catch (err) {
             this.markProviderError(err);
             console.error("[bastra.embeddings] batch error, requeue:", err);
