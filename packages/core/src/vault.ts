@@ -597,7 +597,10 @@ export class Vault {
     let raw: string;
     let st: Awaited<ReturnType<typeof stat>>;
     try {
-      [raw, st] = await Promise.all([readFile(filePath, "utf8"), stat(filePath)]);
+      // The stamp first: a change between the two then shows as drift in the next reconcile. The other way
+      // round, or at once, old text could get the new stamp and stay for good.
+      st = await stat(filePath);
+      raw = await readFile(filePath, "utf8");
     } catch (err) {
       throw new VaultIOError(filePath, err as Error);
     }
