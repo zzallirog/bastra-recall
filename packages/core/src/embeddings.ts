@@ -20,7 +20,8 @@ import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import type { Memory } from "./schema.js";
 import type { Vault, VaultEvent } from "./vault.js";
-import { EmbedCache, embedBody, hashEmbedContent } from "./embed-cache.js";
+import { EmbedCache, hashEmbedContent } from "./embed-cache.js";
+import { buildEmbedText } from "./embed-input.js";
 import { RRF_K, RRF_SCALE, rrfVectorWeight } from "./rrf.js";
 // #493: Die Provider stehen seit dem 800-Zeilen-Schnitt daneben. Re-exportiert,
 // damit jeder bestehende Import aus `embeddings.js` unverändert weiterläuft.
@@ -663,15 +664,6 @@ export class EmbeddingIndex {
 }
 
 // ─── helpers ─────────────────────────────────────────────────────
-
-/** Baut den Text der ein Memory vector-mäßig repräsentiert. Title +
- *  Tags + recall_when + Summary + Body-Anfang ohne Auto-Related-Section
- *  (#631, siehe `embedBody`), auf 4000 chars limitiert (Token-Budget). */
-function buildEmbedText(m: Memory): string {
-  const fm = m.fm;
-  const parts = [fm.title, fm.tags.join(" "), fm.recall_when.join(" "), fm.summary, embedBody(m)];
-  return parts.filter((p) => p && p.length > 0).join("\n");
-}
 
 export function cosine(a: Float32Array, b: Float32Array): number {
   if (a.length !== b.length) return 0;

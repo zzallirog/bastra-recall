@@ -4,7 +4,7 @@ import { appendFile, mkdir } from "node:fs/promises";
 import { readAppRecord, writeAppRecord, deleteAppRecord } from "./app-record-store.js";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { cosine, isLoopbackHost, type EmbeddingProvider, type Vault } from "@bastra-recall/core";
+import { cosine, isLoopbackHost, isOllamaProviderFor, type EmbeddingProvider, type Vault } from "@bastra-recall/core";
 import { DRAFT_STORE_LOCK, draftsPath, draftVectorsPath, listDrafts, type Draft } from "./draft-store.js";
 import { bigramSet, dice } from "./stop-lane-repeat.js";
 import { withPathLock } from "./path-lock.js";
@@ -89,7 +89,7 @@ function validVector(vector: Float32Array, dim: number): boolean {
   return nonzero;
 }
 export function localDraftProvider(opts: DraftShadowOptions): EmbeddingProvider | null {
-  if (!opts.provider || !opts.ollama || opts.provider.id !== `ollama-${opts.ollama.model}`) return null;
+  if (!opts.provider || !opts.ollama || !isOllamaProviderFor(opts.provider.id, opts.ollama.model)) return null;
   try {
     const url = new URL(opts.ollama.baseURL);
     if (!["http:", "https:"].includes(url.protocol) || !isLoopbackHost(url.hostname.toLowerCase())) return null;

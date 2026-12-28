@@ -11,6 +11,7 @@
  */
 import * as http from "node:http";
 import * as https from "node:https";
+import { embedProviderId } from "./embed-input.js";
 import { assertLocalOrOptIn, isLoopbackHost } from "./ollama-egress.js";
 import { redactSecrets } from "./scrub.js";
 
@@ -18,7 +19,8 @@ import { redactSecrets } from "./scrub.js";
 
 export interface EmbeddingProvider {
   /** Stable ID für Persistenz-Header — bei Provider-Wechsel wird der
-   *  Index invalidiert, weil Cosine zwischen Modellen sinnlos ist. */
+   *  Index invalidiert, weil Cosine zwischen Modellen sinnlos ist. Dasselbe
+   *  gilt für das Eingabeformat, siehe `embed-input.ts`. */
   readonly id: string;
   readonly dim: number;
   embed(texts: string[]): Promise<Float32Array[]>;
@@ -116,7 +118,7 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
     this.timeoutMs = opts.timeoutMs ?? EMBED_REQUEST_TIMEOUT_MS;
     this.model = opts.model ?? "text-embedding-3-small";
     this.dim = opts.dim ?? 1536;
-    this.id = `openai-${this.model}`;
+    this.id = embedProviderId(`openai-${this.model}`);
   }
 
   async embed(texts: string[]): Promise<Float32Array[]> {
@@ -288,7 +290,7 @@ export class OllamaEmbeddingProvider implements EmbeddingProvider {
     // override-bar. Bei Mismatch wird der Index automatisch invalidiert
     // (siehe load(): dim/provider-Check).
     this.dim = opts.dim ?? 768;
-    this.id = `ollama-${this.model}`;
+    this.id = embedProviderId(`ollama-${this.model}`);
     this.keepAlive = opts.keepAlive;
   }
 

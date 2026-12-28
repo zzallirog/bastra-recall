@@ -62,7 +62,7 @@ export interface EmbedCacheFile {
 
 /**
  * Stable hash über den embed-relevanten Content. Identisch zum Format,
- * das `buildEmbedText()` in embeddings.ts produziert — wir hashen aber die
+ * das `buildEmbedText()` in embed-input.ts produziert — wir hashen aber die
  * Quellfelder direkt, damit der Hash unabhängig von Format-Änderungen am
  * Embed-Text stabil bleibt (insgesamt sind die Felder das, was zählt).
  */
