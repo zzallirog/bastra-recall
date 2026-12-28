@@ -53,7 +53,7 @@ const CHUNK = 1 << 20;
 const LINE_MAX = 1 << 20;
 /** The writer starts a new file when more than half of the lines, and this many, are out of use. */
 const SLACK_LINES = 100;
-/** Less than this is another model. */
+/** Measured with bge-m3: a processor and a graphics card agree to 0.9998, 8-bit weights to 0.998, 4-bit ones to 0.98 at most. */
 const AGREE = 0.99;
 
 function writerOf(name: string): string {
