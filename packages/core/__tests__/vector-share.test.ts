@@ -288,6 +288,24 @@ describe("vector-share", { concurrency: true }, () => {
     });
   });
 
+  test("a journal that cannot be read is named in health and does not keep the others from it", async () => {
+    await withShare(1, async (f) => {
+      await journalOf(f, "a").publish(vectorsOf(0, 2), false);
+      // A folder in the place of a file: before and after the readable one.
+      for (const other of ["0000000000000000.1.log", "ffffffffffffffff.1.log"]) await mkdir(path.join(f.dir, other));
+      const b = journalOf(f, "b");
+      assert.deepEqual(await b.take(new Set(HASHES.slice(0, 2))), vectorsOf(0, 2));
+      assert.ok(b.health().last_error);
+      await b.publish(vectorsOf(0, 3), false);
+      assert.equal(await f.journals().then((names) => names.length), 4, "and its own is written");
+      for (const other of ["0000000000000000.1.log", "ffffffffffffffff.1.log"]) {
+        await rm(path.join(f.dir, other), { recursive: true });
+      }
+      assert.deepEqual(await b.take(new Set(HASHES.slice(0, 3))), vectorsOf(0, 3));
+      assert.equal(b.health().last_error, null);
+    });
+  });
+
   test("names and lines in the folder say nothing about the machine", async () => {
     await withShare(1, async (f) => {
       await journalOf(f, "a").publish(vectorsOf(0, 1), false);

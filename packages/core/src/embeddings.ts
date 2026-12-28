@@ -119,6 +119,9 @@ export type EmbedListener = (id: string) => void;
 /** Quiet period before the vectors are written. */
 const PERSIST_QUIET_MS = 1_000;
 
+/** The same with a journal: until a vector is written, another machine that sees the change embeds it too. */
+const SHARE_QUIET_MS = 100;
+
 /** Memories in one provider call. */
 const BATCH_SIZE = 50;
 
@@ -429,7 +432,7 @@ export class EmbeddingIndex {
    * Debounced persist — viele Add-Events in Folge schreiben nur einmal raus.
    * The store writes changed rows only, so a long backfill does not push its write back; `wait` is longer after a failure.
    */
-  private schedulePersist(wait = PERSIST_QUIET_MS): void {
+  private schedulePersist(wait = this.journal ? SHARE_QUIET_MS : PERSIST_QUIET_MS): void {
     if (this.persistTimer && this.store) return;
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = setTimeout(() => {
