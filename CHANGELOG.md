@@ -77,6 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Vault: an edit that landed while its file was being read could stay unnoticed
+  until the next edit. The periodic reconcile now finds it.
 - Vault roots: two processes that register different vault roots at the same
   time no longer lose one of the entries. Reading, merging and replacing the
   history now runs under a lock file; a lock that stays held ends the save
