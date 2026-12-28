@@ -1,7 +1,7 @@
 import { isCloudPlaceholderError, CLOUD_OFFLINE_GUIDANCE } from "./cloud-placeholder.js";
 import { diagnosticLine } from "./diagnostic-line.js";
 import { createHash } from "node:crypto";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import { join, basename, relative, sep } from "node:path";
 import chokidar, { type FSWatcher } from "chokidar";
 import matter from "gray-matter";
@@ -606,10 +606,15 @@ export class Vault {
     let raw: string;
     let st: Awaited<ReturnType<typeof stat>>;
     try {
-      // The stamp first: a change between the two then shows as drift in the next reconcile. The other way
-      // round, or at once, old text could get the new stamp and stay for good.
-      st = await stat(filePath);
-      raw = await readFile(filePath, "utf8");
+      // The stamp first, and of the same open file: a change between the two then shows as drift in the next
+      // reconcile. The other way round, or at once, old text could get the new stamp and stay for good.
+      const file = await open(filePath);
+      try {
+        st = await file.stat();
+        raw = await readFile(file, "utf8");
+      } finally {
+        await file.close();
+      }
     } catch (err) {
       throw new VaultIOError(filePath, err as Error);
     }

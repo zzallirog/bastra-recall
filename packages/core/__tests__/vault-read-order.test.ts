@@ -18,7 +18,7 @@ test("an edit that lands while the file is being read is found by the next recon
   let edit: (() => Promise<void>) | null = null;
   let landed: Promise<void> | null = null;
   fs.readFile = (async (...args: Parameters<typeof readFile>) => {
-    if (args[0] !== file || !edit) return readFile(...args);
+    if (!edit) return readFile(...args);
     const run = edit;
     edit = null;
     const text = readFile(...args);
