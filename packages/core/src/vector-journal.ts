@@ -105,11 +105,6 @@ export class VectorJournal {
     );
   }
 
-  /** Resolves when nothing is being read or written any more. */
-  idle(): Promise<void> {
-    return this.inTurn(async () => undefined);
-  }
-
   health(): { journals: number; last_error: string | null; last_error_at: string | null } {
     return {
       journals: this.files.size,

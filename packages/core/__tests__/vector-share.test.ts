@@ -9,7 +9,7 @@ import { Vault } from "../src/vault.js";
 import { hashEmbedContent } from "../src/embed-cache.js";
 import { EmbeddingIndex, type EmbeddingProvider } from "../src/embeddings.js";
 import { VectorJournal } from "../src/vector-journal.js";
-import { copyVectors, localVectorDb } from "../src/vector-store.js";
+import { copyVectors, localVectorDb, type VectorStore } from "../src/vector-store.js";
 
 process.env.BASTRA_VECTOR_SHARE = "1";
 process.env.BASTRA_VECTOR_DB = "local";
@@ -178,6 +178,27 @@ describe("vector-share", { concurrency: true }, () => {
         assert.deepEqual(there.vector("m1"), here.vector("m1"));
       }
       assert.equal((await f.journals()).length, 2, "one file per machine");
+    });
+  });
+
+  test("stop() in the middle of a write still gives the last vectors to the others", async () => {
+    await withShare(3, async (f) => {
+      const a = await f.machine("a").start();
+      await waitFor(async () => (await f.lines()) === 3, "first lines");
+      // Held in the store: the journal has not been asked yet when stop() comes.
+      const store = (a.index as unknown as { store: VectorStore }).store;
+      const save = store.save.bind(store);
+      let saving = false;
+      store.save = async (...args) => {
+        saving = true;
+        const written = await save(...args);
+        await new Promise((r) => setTimeout(r, 200));
+        return written;
+      };
+      await a.edit("m1", "just before the end");
+      await waitFor(() => saving, "write under way");
+      await a.index.stop();
+      assert.equal(await f.lines(), 4);
     });
   });
 

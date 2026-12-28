@@ -140,6 +140,8 @@ export class EmbeddingIndex {
   private pendingQueue: Set<string> = new Set();
   private processing = false;
   private persistTimer: NodeJS.Timeout | null = null;
+  /** The write the timer has started, with its part for the journal. */
+  private persisting: Promise<void> = Promise.resolve();
   /** Vectors in the JSON file after the last load or write; the database counts its own rows. */
   private jsonRows = 0;
   private storeError: { message: string; at: string } | null = null;
@@ -243,7 +245,8 @@ export class EmbeddingIndex {
         console.error(`[bastra.embeddings] final persist failed: ${(err as Error).message}`);
       }
     }
-    await this.journal?.idle();
+    // Closing the store ends the right to write the journal, so a write under way comes first.
+    if (this.journal) await this.persisting;
     await this.store
       ?.close()
       .catch((err: unknown) => console.error("[bastra.embeddings] vector database close error:", err));
@@ -437,7 +440,7 @@ export class EmbeddingIndex {
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
-      void this.persist();
+      this.persisting = this.persist();
     }, wait);
   }
 
