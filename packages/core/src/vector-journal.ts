@@ -12,6 +12,10 @@
  * A vector is found by the hash of the text it was made of. A lost line costs
  * one embedding, never a memory.
  *
+ * The model name in a line is a claim: another build of the model can stand
+ * behind it. So one vector of each machine is compared with one made here before
+ * the others are taken, and a machine whose vector differs is left out.
+ *
  * Whoever can read the folder reads all of it. This is not access control.
  */
 import { randomBytes } from "node:crypto";
@@ -28,10 +32,20 @@ interface Journal {
   /** All lines, also the ones without use for this index. */
   lines: number;
   records: Map<string, { at: number; length: number }>;
+  /** When the file was last written, by the clock of the file server. */
+  writtenAt: number;
+  /** The model of the last line that is not for ours. */
+  otherModel: string | null;
+  /** How many records are for a text the vault has now; null = not counted yet. */
+  fits: number | null;
 }
+
+/** How close vectors of another machine are to those made here, as a cosine; null = cannot be told now. */
+export type Compare = (theirs: ReadonlyMap<string, Float32Array>) => Promise<number | null>;
 
 const NAME = /^([0-9a-f]{16})\.(\d+)\.log$/;
 const HASH = /^[0-9a-f]{64}$/;
+const MODEL = /^[\w.%!~*'()-]{1,200}\/\d+$/;
 /** Where the hash and the model begin in a line. */
 const HASH_AT = 9;
 const MODEL_AT = HASH_AT + 64;
@@ -39,9 +53,21 @@ const CHUNK = 1 << 20;
 const LINE_MAX = 1 << 20;
 /** The writer starts a new file when more than half of the lines, and this many, are out of use. */
 const SLACK_LINES = 100;
+/** Less than this is another model. */
+const AGREE = 0.99;
 
 function writerOf(name: string): string {
   return name.slice(0, 16);
+}
+
+function isWhole(line: Buffer): boolean {
+  return parseInt(line.toString("latin1", 0, 8), 16) === crc32(line.subarray(HASH_AT));
+}
+
+/** The model a line was written for, as it stands there. */
+function modelOf(line: Buffer): string | null {
+  const name = line.toString("latin1", MODEL_AT + 1, line.indexOf(" ", MODEL_AT + 1));
+  return MODEL.test(name) && isWhole(line) ? name : null;
 }
 
 export class VectorJournal {
@@ -55,6 +81,10 @@ export class VectorJournal {
   private ownEnd: number | null = null;
   private failure: { message: string; at: string } | null = null;
   private queue: Promise<unknown> = Promise.resolve();
+  /** What the comparison gave, by writer. */
+  private readonly agreement = new Map<string, number>();
+  /** Texts the vault had at the last count. */
+  private needed = 0;
 
   constructor(
     private readonly vaultRoot: string,
@@ -67,15 +97,45 @@ export class VectorJournal {
     this.lineLength = MODEL_AT + this.label.length + 4 * Math.ceil((4 * model.dim) / 3);
   }
 
-  /** The vectors any machine has written for these content hashes. */
-  take(hashes: ReadonlySet<string>): Promise<Vectors> {
+  /** The vectors any machine has written for these content hashes, except machines whose vectors are not like ours. */
+  async take(hashes: ReadonlySet<string>, compare: Compare): Promise<Vectors> {
+    const good: Vectors = new Map();
+    for (;;) {
+      const found = await this.look(new Set([...hashes].filter((hash) => !good.has(hash))));
+      let refused = false;
+      for (const [writer, vectors] of found) {
+        if (writer !== this.writer && !this.agreement.has(writer)) {
+          const agreement = await compare(vectors);
+          if (agreement === null) continue;
+          this.agreement.set(writer, Number(agreement.toFixed(4)));
+        }
+        if (this.isRefused(writer)) refused = true;
+        else for (const [hash, vector] of vectors) good.set(hash, vector);
+      }
+      // What a refused machine had can be in the journal of another one.
+      if (!refused) return good;
+    }
+  }
+
+  /** The vectors for `hashes` by writer, each hash once. */
+  private look(hashes: ReadonlySet<string>): Promise<Map<string, Vectors>> {
     return this.inTurn(async () => {
-      const found: Vectors = new Map();
+      const found = new Map<string, Vectors>();
+      const left = new Set(hashes);
+      const accept = (name: string, hash: string, vector: Float32Array) => {
+        if (this.isRefused(writerOf(name)) || !this.usable(vector) || !left.delete(hash)) return;
+        const vectors = found.get(writerOf(name)) ?? new Map<string, Float32Array>();
+        found.set(writerOf(name), vectors.set(hash, vector));
+      };
       await this.guarded(async () => {
-        const failed = await this.refresh(hashes, found);
+        let failed = await this.refresh((name, hash, vector) => left.has(hash) && accept(name, hash, vector()));
         for (const [name, journal] of this.files) {
-          const here = [...hashes].filter((hash) => !found.has(hash) && journal.records.has(hash));
-          if (here.length > 0) await this.readRecords(name, journal, here, found);
+          const here = this.isRefused(writerOf(name)) ? [] : [...left].filter((hash) => journal.records.has(hash));
+          if (here.length === 0) continue;
+          await this.readRecords(name, journal, here, accept).catch((err: NodeJS.ErrnoException) => {
+            if (err.code === "ENOENT") this.files.delete(name);
+            else failed = err;
+          });
         }
         if (failed) throw failed;
       });
@@ -94,10 +154,8 @@ export class VectorJournal {
         const newest = await this.ownNumber();
         const number = complete && this.wasteful(newest, live) ? Math.max(newest + 1, Date.now()) : newest;
         const own = `${this.writer}.${number || Date.now()}.log`;
-        const held = [...this.files].filter(([name]) => name === own || writerOf(name) !== this.writer);
-        const missing = [...live].filter(
-          ([hash, vector]) => !held.some(([, journal]) => journal.records.has(hash)) && this.usable(vector)
-        );
+        const held = this.count(live, own, complete);
+        const missing = [...live].filter(([hash, vector]) => !held.has(hash) && this.usable(vector));
         if (missing.length > 0) await this.append(own, missing);
         // Only now: until here a reader finds every record in the old file.
         for (const name of [...this.files.keys()]) {
@@ -110,12 +168,59 @@ export class VectorJournal {
     );
   }
 
-  health(): { journals: number; last_error: string | null; last_error_at: string | null } {
+  health() {
     return {
       journals: this.files.size,
+      others: [...this.files].flatMap(([name, journal]) => {
+        const writer = writerOf(name);
+        if (writer === this.writer) return [];
+        return {
+          file: name,
+          records: journal.records.size,
+          fits: journal.fits,
+          last_write_at: new Date(journal.writtenAt).toISOString(),
+          agreement: this.agreement.get(writer) ?? null,
+          error: this.useless(writer, journal),
+        };
+      }),
       last_error: this.failure?.message ?? null,
       last_error_at: this.failure?.at ?? null,
     };
+  }
+
+  /** Why nothing is taken from a journal that is there and can be read. */
+  private useless(writer: string, { records, lines, otherModel, fits }: Journal): string | null {
+    const ours = this.label.toString("latin1").trim();
+    if (this.isRefused(writer)) {
+      return `its vectors are not taken: for the same text, its vector and the one made here agree only to ${this.agreement.get(writer)!.toFixed(3)}, so another build of ${ours} made them`;
+    }
+    if (records.size === 0 && otherModel) {
+      return `none of its ${lines} vectors is for ${ours}, the model of this machine; the last one is for ${otherModel}`;
+    }
+    // A working machine drops what it no longer uses, so it does not keep this many old ones.
+    if (fits === 0 && records.size >= Math.min(SLACK_LINES, this.needed)) {
+      return `none of its ${records.size} vectors is for a text the vault has now: its machine has another version of Bastra, or is no longer in use`;
+    }
+    return null;
+  }
+
+  private isRefused(writer: string): boolean {
+    // Not `<`: NaN, from a model that gives no numbers here, is no agreement either.
+    return !((this.agreement.get(writer) ?? 1) >= AGREE);
+  }
+
+  /** The hashes in `live` that need no line in `own`. On the way, how much of each journal is of use. */
+  private count(live: Vectors, own: string, complete: boolean): Set<string> {
+    const held = new Set<string>();
+    if (complete) this.needed = live.size;
+    for (const [name, journal] of this.files) {
+      const here = [...live.keys()].filter((hash) => journal.records.has(hash));
+      if (complete) journal.fits = here.length;
+      const writer = writerOf(name);
+      if (name !== own && (writer === this.writer || this.isRefused(writer))) continue;
+      for (const hash of here) held.add(hash);
+    }
+    return held;
   }
 
   private inTurn<T>(work: () => Promise<T>): Promise<T> {
@@ -139,10 +244,16 @@ export class VectorJournal {
   }
 
   /**
-   * Reads what was added to the folder; vectors for `wanted` hashes go into `found` on the way. One file that
-   * cannot be read does not keep the others from it: its error is returned.
+   * Reads what was added to the folder. One file that cannot be read does not keep the others from it: its error
+   * is returned.
    */
-  private async refresh(wanted?: ReadonlySet<string>, found?: Vectors): Promise<Error | null> {
+  private async refresh(
+    onRecord?: (name: string, hash: string, vector: () => Float32Array) => void
+  ): Promise<Error | null> {
+    this.writer ??= await readFile(this.writerFile, "utf8").then(
+      (text) => (/^[0-9a-f]{16}$/.test(text) ? text : null),
+      () => null
+    );
     const listed = await readdir(this.dir).catch(async (err: NodeJS.ErrnoException) => {
       if (err.code !== "ENOENT") throw err;
       // The place of a share that is not mounted can be an empty folder. Nothing is to be written there.
@@ -154,9 +265,7 @@ export class VectorJournal {
     const names = listed.filter((name) => NAME.test(name));
     for (const name of [...this.files.keys()]) if (!names.includes(name)) this.files.delete(name);
     for (const name of names) {
-      await this.readNew(name, (hash, vector) => {
-        if (wanted?.has(hash)) this.accept(hash, vector(), found);
-      }).catch((err: NodeJS.ErrnoException) => {
+      await this.readNew(name, (hash, vector) => onRecord?.(name, hash, vector)).catch((err: NodeJS.ErrnoException) => {
         // ENOENT: its writer has just replaced it.
         if (err.code === "ENOENT") this.files.delete(name);
         else failed = err;
@@ -169,10 +278,12 @@ export class VectorJournal {
     const handle = await open(path.join(this.dir, name), "r");
     try {
       let journal = this.files.get(name);
-      if (!journal || (await handle.stat()).size < journal.end) {
-        journal = { end: 0, lines: 0, records: new Map() };
+      const { size, mtimeMs } = await handle.stat();
+      if (!journal || size < journal.end) {
+        journal = { end: 0, lines: 0, records: new Map(), writtenAt: 0, otherModel: null, fits: null };
         this.files.set(name, journal);
       }
+      journal.writtenAt = mtimeMs;
       let rest = Buffer.alloc(0);
       for (;;) {
         const chunk = Buffer.allocUnsafe(CHUNK);
@@ -187,7 +298,7 @@ export class VectorJournal {
           if (hash) {
             journal.records.set(hash, { at: journal.end + from, length: line.length });
             onRecord?.(hash, () => this.vectorOf(line));
-          }
+          } else journal.otherModel = modelOf(line) ?? journal.otherModel;
           from = to + 1;
         }
         // No line is this long: damage without a line break, not to be read again and again.
@@ -200,14 +311,19 @@ export class VectorJournal {
     }
   }
 
-  private async readRecords(name: string, journal: Journal, hashes: string[], found: Vectors): Promise<void> {
+  private async readRecords(
+    name: string,
+    journal: Journal,
+    hashes: string[],
+    accept: (name: string, hash: string, vector: Float32Array) => void
+  ): Promise<void> {
     const handle = await open(path.join(this.dir, name), "r");
     try {
       for (const hash of hashes) {
         const { at, length } = journal.records.get(hash)!;
         const line = Buffer.alloc(length);
         await handle.read(line, 0, length, at);
-        if (this.hashOf(line) === hash) this.accept(hash, this.vectorOf(line), found);
+        if (this.hashOf(line) === hash) accept(name, hash, this.vectorOf(line));
       }
     } finally {
       await handle.close();
@@ -217,7 +333,7 @@ export class VectorJournal {
   /** The content hash of an undamaged line of our model. */
   private hashOf(line: Buffer): string | null {
     if (line.length !== this.lineLength) return null;
-    if (parseInt(line.toString("latin1", 0, 8), 16) !== crc32(line.subarray(HASH_AT))) return null;
+    if (!isWhole(line)) return null;
     const hash = line.toString("latin1", HASH_AT, MODEL_AT);
     return HASH.test(hash) && line.subarray(MODEL_AT, MODEL_AT + this.label.length).equals(this.label) ? hash : null;
   }
@@ -230,10 +346,6 @@ export class VectorJournal {
     return vector.length === this.model.dim && Number.isFinite(sum);
   }
 
-  private accept(hash: string, vector: Float32Array, found?: Vectors): void {
-    if (this.usable(vector)) found?.set(hash, vector);
-  }
-
   private vectorOf(line: Buffer): Float32Array {
     const bytes = Buffer.from(line.toString("latin1", MODEL_AT + this.label.length), "base64");
     return new Float32Array(new Uint8Array(bytes).buffer);
@@ -241,10 +353,6 @@ export class VectorJournal {
 
   /** The number of our newest file, 0 without one. */
   private async ownNumber(): Promise<number> {
-    this.writer ??= await readFile(this.writerFile, "utf8").then(
-      (text) => (/^[0-9a-f]{16}$/.test(text) ? text : null),
-      () => null
-    );
     const number = this.newestOf(this.writer);
     const journal = this.files.get(`${this.writer}.${number}.log`);
     // Lines in our file that we did not write: a copied disk image has made two machines the same writer.

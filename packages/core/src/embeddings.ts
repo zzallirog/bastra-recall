@@ -105,7 +105,11 @@ export interface EmbeddingRuntimeHealth {
     last_error: string | null;
     last_error_at: string | null;
     /** The journals in the shared folder, and why the last exchange with them failed. */
-    share?: ReturnType<VectorJournal["health"]>;
+    share?: ReturnType<VectorJournal["health"]> & {
+      /** Vectors since the start: from the journals of other machines, and made here. */
+      taken: number;
+      embedded: number;
+    };
   };
 }
 
@@ -136,6 +140,7 @@ export class EmbeddingIndex {
   private readonly localDb: string | null;
   /** Set by BASTRA_VECTOR_SHARE: the vectors of the other machines, and the way of ours to them. */
   private readonly journal: VectorJournal | null;
+  private readonly since = { taken: 0, embedded: 0 };
   private detach?: () => void;
   private pendingQueue: Set<string> = new Set();
   private processing = false;
@@ -504,13 +509,38 @@ export class EmbeddingIndex {
     if (!this.journal || items.length === 0) return items;
     // Counted as under way: the vectors in memory are not complete until this is done.
     this.inFlight++;
-    const found = await this.journal.take(new Set(items.map(({ hash }) => hash))).finally(() => (this.inFlight -= 1));
+    const found = await this.journal
+      .take(new Set(items.map(({ hash }) => hash)), (theirs) => this.compare(theirs, items))
+      .finally(() => (this.inFlight -= 1));
     const taken = items.filter(({ hash }) => found.has(hash));
     if (taken.length === 0) return items;
     for (const item of taken) this.keep(item, found.get(item.hash)!);
+    this.since.taken += taken.length;
     this.schedulePersist();
     this.notifyEmbedded(taken);
     return items.filter(({ hash }) => !found.has(hash));
+  }
+
+  /** Embeds one text that another machine has embedded too: is it the same model? */
+  private async compare(
+    theirs: ReadonlyMap<string, Float32Array>,
+    items: { id: string; hash: string }[]
+  ): Promise<number | null> {
+    for (const { id, hash } of items) {
+      const vector = theirs.get(hash);
+      const memory = this.vault.get(id);
+      if (!vector || !memory || hashEmbedContent(memory) !== hash) continue;
+      try {
+        const [ours] = await this.provider.embed([buildEmbedText(memory)]);
+        this.markProviderOk();
+        return cosine(ours, vector);
+      } catch (err) {
+        this.markProviderError(err);
+        console.error("[bastra.embeddings] a journal could not be checked:", err);
+        return null;
+      }
+    }
+    return null;
   }
 
   /**
@@ -648,7 +678,7 @@ export class EmbeddingIndex {
         rows: this.store?.rows() ?? this.jsonRows,
         last_error: this.storeError?.message ?? null,
         last_error_at: this.storeError?.at ?? null,
-        ...(this.journal ? { share: this.journal.health() } : {}),
+        ...(this.journal ? { share: { ...this.since, ...this.journal.health() } } : {}),
       },
     };
   }
@@ -734,6 +764,7 @@ export class EmbeddingIndex {
           try {
             const vectors = await this.provider.embed(texts);
             this.markProviderOk();
+            this.since.embedded += toEmbed.length;
             for (let i = 0; i < toEmbed.length; i++) {
               this.keep(toEmbed[i], vectors[i]);
             }
