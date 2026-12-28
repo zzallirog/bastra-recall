@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="452" viewBox="0 0 800 452" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="At 6,000 memories one change writes 34 MB with JSON, 67 KB with vectors.db">
+<rect width="800" height="452" fill="#0d1117"/>
+<text x="32.0" y="40.0" fill="#e6edf3" font-size="19" font-weight="600" text-anchor="start">At 6,000 memories one change writes 34 MB with JSON, 67 KB with vectors.db</text>
+<text x="32.0" y="66.0" fill="#9198a1" font-size="14" font-weight="400" text-anchor="start">Bytes written per change, by vault size. Linear scale from zero.</text>
+<line x1="56" y1="356" x2="660" y2="356" stroke="#3d444d" stroke-width="1"/>
+<polyline points="106.3,336.2 207.0,296.5 358.0,237.0 660.0,118.0" fill="none" stroke="#e76624" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="106.3" cy="336.2" r="5" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<text x="102.3" y="323.2" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="end">5.6 MB</text>
+<circle cx="207.0" cy="296.5" r="5" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<text x="203.0" y="283.5" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="end">17 MB</text>
+<circle cx="358.0" cy="237.0" r="5" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<text x="354.0" y="224.0" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="end">34 MB</text>
+<circle cx="660.0" cy="118.0" r="5" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<text x="656.0" y="105.0" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="end">67 MB</text>
+<text x="676.0" y="123.0" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="start">JSON files</text>
+<polyline points="106.3,355.9 207.0,355.8 358.0,355.8 660.0,355.7" fill="none" stroke="#338ced" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="106.3" cy="355.9" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<text x="106.3" y="378.9" fill="#338ced" font-size="15" font-weight="600" text-anchor="middle">24 KB</text>
+<circle cx="207.0" cy="355.8" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<text x="207.0" y="378.8" fill="#338ced" font-size="15" font-weight="600" text-anchor="middle">45 KB</text>
+<circle cx="358.0" cy="355.8" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<text x="358.0" y="378.8" fill="#338ced" font-size="15" font-weight="600" text-anchor="middle">67 KB</text>
+<circle cx="660.0" cy="355.7" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<text x="660.0" y="378.7" fill="#338ced" font-size="15" font-weight="600" text-anchor="middle">92 KB</text>
+<text x="676.0" y="360.7" fill="#e6edf3" font-size="15" font-weight="600" text-anchor="start">vectors.db</text>
+<text x="106.3" y="410.0" fill="#9198a1" font-size="13" font-weight="400" text-anchor="middle">1,000</text>
+<text x="207.0" y="410.0" fill="#9198a1" font-size="13" font-weight="400" text-anchor="middle">3,000</text>
+<text x="358.0" y="410.0" fill="#9198a1" font-size="13" font-weight="400" text-anchor="middle">6,000</text>
+<text x="660.0" y="410.0" fill="#9198a1" font-size="13" font-weight="400" text-anchor="middle">12,000</text>
+<text x="690.0" y="410.0" fill="#9198a1" font-size="13" font-weight="400" text-anchor="start">memories</text>
+<text x="32.0" y="438.0" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">Median of 5 runs, 1024-dimensional vectors, ext4 on NVMe.</text>
+</svg>
