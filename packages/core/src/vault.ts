@@ -241,7 +241,7 @@ export class Vault {
     this.watcher.on("unlink", (p) => {
       if (!isMarkdownFile(p)) return;
       if (!vectorsLocal()) this.handleRemove(p);
-      else void this.folderGone().then((gone) => !gone && this.handleRemove(p));
+      else void this.isGone(p).then((gone) => gone && this.handleRemove(p));
     });
     // #242: FSWatcher is an EventEmitter — an unhandled "error" event kills
     // the process (no uncaughtException handler anywhere in core/daemon).
@@ -544,6 +544,15 @@ export class Vault {
     const unreadable: string[] = [];
     await this.walkDir(this.root, files, unreadable);
     return { files, unreadable };
+  }
+
+  /** The file is gone, and not only the folder with it. Asked last, because the file can be back by now. */
+  private async isGone(file: string): Promise<boolean> {
+    if (await this.folderGone()) return false;
+    return stat(file).then(
+      () => false,
+      (err: NodeJS.ErrnoException) => err.code === "ENOENT"
+    );
   }
 
   /** The vault folder is not there, or is the empty place of a share that is not mounted: no statement about the files. */

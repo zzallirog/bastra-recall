@@ -74,6 +74,8 @@ class Machine {
   readonly data: string;
   vault!: Vault;
   index!: EmbeddingIndex;
+  /** Work on the index before it starts. */
+  prepare: () => void = () => undefined;
   constructor(
     base: string,
     readonly name: string,
@@ -96,6 +98,7 @@ class Machine {
     await this.vault.init();
     process.env.BASTRA_DB_PATH = path.join(this.data, "recall.db");
     this.index = new EmbeddingIndex(this.vault, this.provider, path.join(this.root, ".bastra", "embeddings.json"));
+    this.prepare();
     await this.index.start();
     await this.quiet();
     return this;
@@ -177,7 +180,7 @@ describe("vector-share", { concurrency: true }, () => {
       assert.equal(a.provider.texts.length, 130);
       await waitFor(async () => (await f.lines()) === 130, "journal of the first");
       const b = await f.machine("b").start();
-      assert.equal(b.provider.texts.length, 1, "one text, to check the journal of the first");
+      assert.equal(b.provider.texts.length, 2, "two texts, to check the journal of the first");
       for (let n = 0; n < 130; n++) assert.deepEqual(b.vector(`m${n}`), a.vector(`m${n}`));
       await b.index.stop();
       assert.equal((await f.journals()).length, 1, "what was taken over is not written a second time");
@@ -314,43 +317,167 @@ describe("vector-share", { concurrency: true }, () => {
       assert.deepEqual([c.share.taken, c.share.embedded], [0, 130]);
       assert.match(
         c.share.others.find((o) => o.file === file)!.error!,
-        /none .* mock-a%3Alatest\/4.* is for mock-a\/4$/
+        /for mock-a\/4, this machine needs mock-a%3Alatest\/4: 0 of its 131 vectors/
       );
       assert.equal(c.share.last_error, null, "the exchange itself works");
     });
   });
 
-  test("a journal with the hashes of another version is named in health", async () => {
+  test("a journal with the hashes of another version is named in health, a few old lines are not", async () => {
     await withShare(3, async (f) => {
-      const file = path.join(f.dir, "0000000000000000.1.log");
-      await journalOf(f, "old").publish(vectorsOf(0, 3), false);
-      await rename(path.join(f.dir, (await f.journals())[0]), file);
+      await journalOf(f, "few").publish(vectorsOf(0, 100), false);
+      await journalOf(f, "many").publish(vectorsOf(100, 201), false);
       const a = await f.machine("a").start();
-      await waitFor(() => a.share.others[0]?.error !== null, "reason");
-      assert.match(a.share.others[0].error!, /none of its 3 vectors is for a text the vault has now/);
+      await waitFor(() => a.share.others.every(({ fits }) => fits === 0), "count");
+      const said = new Map(a.share.others.map(({ records, error }) => [records, error]));
+      assert.equal(said.get(100), null);
+      assert.match(said.get(101)!, /none of its 101 vectors is for a text the vault has now/);
       assert.deepEqual([a.share.taken, a.share.embedded], [0, 3]);
     });
   });
 
+  test("a machine that goes over to another model is named, also while its old vectors still fit", async () => {
+    await withShare(3, async (f) => {
+      await f.machine("a").start();
+      await waitFor(async () => (await f.lines()) === 3, "journal of a");
+      const b = await f.machine("b").start();
+      assert.equal(b.share.others[0].error, null);
+      const [file] = await f.journals();
+      await writeFile(path.join(f.base, "a.writer"), file.slice(0, 16));
+      await journalOf(f, "a", { id: "mock-b", dim: 4 }).publish(vectorsOf(0, 1), false);
+      await b.edit("m1", "looks again");
+      await waitFor(() => b.share.others[0].error !== null, "reason");
+      assert.match(b.share.others[0].error!, /its last vector is for mock-b\/4, .* mock-a\/4: 3 of its 4 vectors/);
+      await journalOf(f, "a").publish(vectorsOf(1, 2), false);
+      await b.edit("m1", "and once more");
+      await waitFor(() => b.share.others[0].error === null, "back to the model of b");
+    });
+  });
+
+  for (const [mine, title] of [
+    ["", "the old"],
+    ["new build", "the new"],
+  ]) {
+    test(`a model changed under the same name shows on a machine with ${title} one`, async () => {
+      // One batch, so in the order of the names: m0 is the first, m9 the last, and both stay as they are.
+      await withShare(40, async (f) => {
+        const a = await f.machine("a").start();
+        await waitFor(async () => (await f.lines()) === 40, "journal of a");
+        a.provider.build = "new build";
+        for (let n = 10; n < 20; n++) await a.edit(`m${n}`, `later ${n}`);
+        await waitFor(async () => (await f.lines()) === 50, "lines of the edits");
+        const b = await f.machine("b", "mock-a", mine).start();
+        assert.deepEqual([b.share.taken, b.share.embedded], [0, 40]);
+        assert.match(b.share.others[0].error!, /another build/);
+      });
+    });
+  }
+
+  test("a shortened journal keeps the order in which the vectors were made", async () => {
+    await withShare(1, async (f) => {
+      const a = journalOf(f, "a");
+      await a.publish(vectorsOf(0, 10), false);
+      await a.publish(vectorsOf(100, 300), false);
+      await a.publish(vectorsOf(10, 12), false);
+      const live = new Map([...vectorsOf(5, 12), ...vectorsOf(0, 5)]);
+      const [before] = await f.journals();
+      await a.publish(live, true);
+      assert.notEqual((await f.journals())[0], before);
+      let ends: string[] = [];
+      await journalOf(f, "b").take(new Set(live.keys()), async (theirs) => ((ends = [...theirs.keys()]), 1));
+      assert.deepEqual(ends, [HASHES[0], HASHES[11]]);
+    });
+  });
+
+  test("a machine is left out below the limit and taken above it, by what was measured and not by a rounded value", async () => {
+    await withShare(1, async (f) => {
+      await journalOf(f, "a").publish(vectorsOf(0, 3), false);
+      for (const [agreement, size] of [
+        [0.9826, 0],
+        [0.98996, 0],
+        [0.9988, 3],
+      ]) {
+        const reader = journalOf(f, "b");
+        let asked = 0;
+        const got = await reader.take(new Set(HASHES.slice(0, 3)), async (theirs) => {
+          asked += theirs.size;
+          return agreement;
+        });
+        assert.deepEqual([got.size, asked], [size, 2], `${agreement}`);
+      }
+    });
+  });
+
+  test("a model that fails or gives no numbers here condemns no journal and is asked once", async () => {
+    await withShare(3, async (f) => {
+      for (let n = 0; n < 5; n++) await journalOf(f, `w${n}`).publish(vectorsOf(n, n + 1), false);
+      const b = journalOf(f, "b");
+      let asked = 0;
+      const none = async () => (asked++, null);
+      assert.equal((await b.take(new Set(HASHES.slice(0, 5)), none)).size, 0);
+      assert.equal(asked, 1);
+      assert.equal((await take(b, new Set(HASHES.slice(0, 5)))).size, 5);
+    });
+    await withShare(3, async (f) => {
+      await f.machine("a").start();
+      await waitFor(async () => (await f.lines()) === 3, "journal of a");
+      const b = f.machine("b");
+      const embed = b.provider.embed.bind(b.provider);
+      let calls = 0;
+      b.provider.embed = async (texts) =>
+        calls++ === 0 ? texts.map(() => new Float32Array(4).fill(NaN)) : embed(texts);
+      await b.start();
+      assert.deepEqual([b.share.others[0].agreement, b.share.others[0].error], [null, null]);
+    });
+  });
+
+  test("a text changed on the way is not compared with the vector of the old one, taken vectors are announced", async () => {
+    await withShare(3, async (f) => {
+      await f.machine("a").start();
+      await waitFor(async () => (await f.lines()) === 3, "journal of a");
+      const b = f.machine("b");
+      b.quiet = async () => undefined;
+      const file = path.join(f.root, "m0.md");
+      const announced: string[] = [];
+      b.prepare = () => {
+        b.index.onEmbed((id) => announced.push(id));
+        const journal = inside<VectorJournal>(b.index, "journal");
+        const take = journal.take.bind(journal);
+        journal.take = async (...args) => {
+          journal.take = take;
+          await writeFile(file, memoryMd("m0", "changed on the way"));
+          await b.vault.reindexFile(file);
+          return take(...args);
+        };
+      };
+      await b.start();
+      await waitFor(() => b.index.size() === 3 && b.index.pendingSize() === 0, "all three");
+      await waitFor(() => b.share.embedded === 1, "the changed one");
+      assert.deepEqual([b.share.others[0].error, b.share.taken >= 2], [null, true]);
+      assert.deepEqual([...new Set(announced)].sort(), ["m0", "m1", "m2"]);
+    });
+  });
+
   test("another build behind the same model name is found out before a vector of it is taken", async () => {
-    await withShare(60, async (f) => {
+    // No more than one batch, so that nothing asks the journals a second time.
+    await withShare(40, async (f) => {
       const a = await f.machine("a").start();
-      await waitFor(async () => (await f.lines()) === 60, "journal of a");
+      await waitFor(async () => (await f.lines()) === 40, "journal of a");
       const b = await f.machine("b", "mock-a", "other build").start();
-      assert.equal(b.provider.texts.length, 61);
-      for (let n = 0; n < 60; n++) assert.ok(cosine(b.vector(`m${n}`)!, a.vector(`m${n}`)!) < 0.99);
+      assert.equal(b.provider.texts.length, 42);
+      for (let n = 0; n < 40; n++) assert.ok(cosine(b.vector(`m${n}`)!, a.vector(`m${n}`)!) < 0.99);
       assert.match(b.share.others[0].error!, /another build of mock-a\/4/);
-      assert.deepEqual([b.share.taken, b.share.embedded], [0, 60]);
+      assert.deepEqual([b.share.taken, b.share.embedded], [0, 40]);
       // What a refused machine has written is missing for the ones like b.
-      await waitFor(async () => (await f.lines()) === 120, "journal of b");
+      await waitFor(async () => (await f.lines()) === 80, "journal of b");
       for (const [name, build, like] of [
         ["c", "", a],
         ["d", "other build", b],
       ] as const) {
         const m = await f.machine(name, "mock-a", build).start();
-        assert.deepEqual([m.share.taken, m.share.embedded], [60, 0], `${name} takes from the machine like itself`);
-        for (let n = 0; n < 60; n++) assert.deepEqual(m.vector(`m${n}`), like.vector(`m${n}`));
-        assert.ok(m.provider.texts.length <= 2, "one text for each journal");
+        assert.deepEqual([m.share.taken, m.share.embedded], [40, 0], `${name} takes from the machine like itself`);
+        for (let n = 0; n < 40; n++) assert.deepEqual(m.vector(`m${n}`), like.vector(`m${n}`));
+        assert.ok(m.provider.texts.length <= 4, "two texts for each journal");
       }
     });
   });
@@ -400,7 +527,8 @@ describe("vector-share", { concurrency: true }, () => {
   test("a whole line with a vector of another length or without numbers is not used and not written", async () => {
     await withShare(1, async (f) => {
       const a = journalOf(f, "a");
-      const bad = [new Float32Array(3), new Float32Array(5), new Float32Array([1, NaN, 1, 1])];
+      const bad = [new Float32Array(3).fill(1), new Float32Array(5).fill(1), new Float32Array([1, NaN, 1, 1])];
+      bad.push(new Float32Array(4));
       await a.publish(new Map(bad.map((vector, n) => [HASHES[n], vector])), false);
       assert.deepEqual(await f.journals(), []);
       const lineOf = (hash: string, vector: Float32Array) => {
@@ -409,12 +537,14 @@ describe("vector-share", { concurrency: true }, () => {
       };
       const lines = [...bad, new Float32Array([1, 2, 3, 4])].map((vector, n) => lineOf(HASHES[n], vector));
       await mkdir(f.dir, { recursive: true });
+      // A right checksum over something that is no base64 at all.
+      const body = `${HASHES[5]} mock-a/4 ${"!".repeat(22)}==`;
+      lines.unshift(`${crc32(body).toString(16).padStart(8, "0")} ${body}\n`);
       await writeFile(path.join(f.dir, "0000000000000000.1.log"), lines.join(""));
-      const wanted = new Set(HASHES.slice(0, 4));
-      assert.deepEqual([...(await take(a, wanted)).keys()], [HASHES[3]]);
-      assert.deepEqual([...(await take(a, wanted)).keys()], [HASHES[3]], "also by its place in the file");
-      assert.equal((await journalOf(f, "b").take(wanted, async () => NaN)).size, 0, "nor without a comparison");
-      await a.publish(vectorsOf(0, 1), false);
+      const wanted = new Set(HASHES.slice(0, 6));
+      assert.deepEqual([...(await take(a, wanted)).keys()], [HASHES[4]]);
+      assert.deepEqual([...(await take(a, wanted)).keys()], [HASHES[4]], "also by its place in the file");
+      await a.publish(vectorsOf(2, 3), false);
       assert.equal((await f.journals()).length, 2, "and does not keep the good one of the same text out");
     });
   });
@@ -523,21 +653,100 @@ describe("vector-share", { concurrency: true }, () => {
     });
   });
 
-  test("a journal that cannot be read is named in health and does not keep the others from it", async () => {
+  test("a journal that cannot be read is named in health, keeps no other from it, and nothing is written again for it", async () => {
     await withShare(1, async (f) => {
       await journalOf(f, "a").publish(vectorsOf(0, 2), false);
-      // A folder in the place of a file: before and after the readable one.
-      for (const other of ["0000000000000000.1.log", "ffffffffffffffff.1.log"]) await mkdir(path.join(f.dir, other));
       const b = journalOf(f, "b");
-      assert.deepEqual(await take(b, new Set(HASHES.slice(0, 2))), vectorsOf(0, 2));
-      assert.ok(b.health().last_error);
-      await b.publish(vectorsOf(0, 3), false);
-      assert.equal(await f.journals().then((names) => names.length), 4, "and its own is written");
+      const readNew = Reflect.get(b, "readNew").bind(b) as (...args: unknown[]) => Promise<void>;
+      let broken = true;
+      Reflect.set(b, "readNew", async (name: string, ...rest: unknown[]) => {
+        if (broken && /^(0{16}|f{16})/.test(name)) throw new Error("EACCES: permission denied");
+        return readNew(name, ...rest);
+      });
       for (const other of ["0000000000000000.1.log", "ffffffffffffffff.1.log"]) {
-        await rm(path.join(f.dir, other), { recursive: true });
+        await writeFile(path.join(f.dir, other), "x\n");
       }
+      assert.deepEqual(await take(b, new Set(HASHES.slice(0, 2))), vectorsOf(0, 2));
+      assert.match(b.health().last_error ?? "", /EACCES/);
+      assert.equal(await b.publish(vectorsOf(0, 3), false), true, "written, so no other try");
+      assert.match(b.health().last_error ?? "", /EACCES/);
+      assert.equal((await f.journals()).length, 4, "and its own is there");
+      broken = false;
       assert.deepEqual(await take(b, new Set(HASHES.slice(0, 3))), vectorsOf(0, 3));
       assert.equal(b.health().last_error, null);
+    });
+  });
+
+  test("a failed write stays in health while the folder can still be read, and goes on in the same file", async () => {
+    await withShare(1, async (f) => {
+      const a = journalOf(f, "a");
+      await a.publish(vectorsOf(0, 1), false);
+      const readNew = Reflect.get(a, "readNew").bind(a) as (...args: unknown[]) => Promise<void>;
+      let calls = 0;
+      // The second one is after the append: the lines are written, and the server is gone before it is known.
+      Reflect.set(a, "readNew", async (...args: unknown[]) => {
+        if (++calls === 2) throw new Error("EHOSTDOWN: host is down");
+        return readNew(...args);
+      });
+      assert.equal(await a.publish(vectorsOf(0, 2), false), false);
+      await take(a, new Set(HASHES.slice(0, 1)));
+      assert.match(a.health().last_error ?? "", /EHOSTDOWN/);
+      assert.equal(await a.publish(vectorsOf(0, 3), false), true);
+      assert.equal(a.health().last_error, null);
+      assert.deepEqual([(await f.journals()).length, await f.lines()], [1, 3]);
+    });
+  });
+
+  test("a link or a folder with the name of a journal is left alone, and a journal that became shorter is read anew", async () => {
+    await withShare(1, async (f) => {
+      await journalOf(f, "a").publish(vectorsOf(0, 6), false);
+      const [name] = await f.journals();
+      await mkdir(path.join(f.dir, "0000000000000000.1.log"));
+      await symlink("/dev/zero", path.join(f.dir, "1111111111111111.1.log"));
+      const b = journalOf(f, "b");
+      assert.deepEqual(await take(b, new Set(HASHES.slice(0, 6))), vectorsOf(0, 6));
+      assert.equal(b.health().last_error, null);
+      const lines = (await readFile(path.join(f.dir, name), "utf8")).split("\n");
+      await writeFile(path.join(f.dir, name), [lines[4], lines[5], ""].join("\n"));
+      assert.deepEqual([...(await take(b, new Set(HASHES.slice(0, 6)))).keys()], [HASHES[4], HASHES[5]]);
+      assert.equal(b.health().others[0].records, 2);
+      // Damage without a line break is passed once.
+      await appendFile(path.join(f.dir, name), "x".repeat(3 << 20));
+      await take(b, new Set());
+      const { end } = (Reflect.get(b, "files") as Map<string, { end: number }>).get(name)!;
+      assert.ok(end > 2 << 20, `read up to ${end}`);
+    });
+  });
+
+  test("stop() does not wait for a folder that does not answer", { timeout: 40_000 }, async () => {
+    await withShare(3, async (f) => {
+      const a = await f.machine("a").start();
+      await waitFor(async () => (await f.lines()) === 3, "first lines");
+      const journal = inside<VectorJournal>(a.index, "journal");
+      let asked = 0;
+      journal.publish = () => (asked++, new Promise(() => undefined));
+      await a.edit("m1", "never written");
+      await waitFor(() => asked > 0, "write under way");
+      const began = Date.now();
+      await a.index.stop();
+      assert.ok(Date.now() - began < 20_000);
+      assert.equal(a.index.runtimeHealth().store?.rows, 3);
+    });
+  });
+
+  test("a note reported gone that is back by then stays", async () => {
+    await withShare(2, async (f) => {
+      const a = await f.machine("a").start();
+      a.vault.startWatching();
+      const watcher = Reflect.get(a.vault, "watcher") as { emit(event: string, file: string): boolean };
+      const removed: string[] = [];
+      a.vault.on((e) => e.kind === "remove" && removed.push(e.id));
+      await rm(path.join(f.root, "m1.md"));
+      for (const id of ["m0", "m1"]) watcher.emit("unlink", path.join(f.root, `${id}.md`));
+      await waitFor(() => removed.length > 0, "removal");
+      await new Promise((r) => setTimeout(r, 100));
+      await a.vault.stop();
+      assert.deepEqual(removed, ["m1"]);
     });
   });
 
@@ -577,7 +786,7 @@ describe("vector-share", { concurrency: true }, () => {
       await waitFor(() => error() === null, "the error goes");
       assert.equal(await f.lines(), 4);
       const b = await f.machine("b").start();
-      assert.equal(b.provider.texts.length, 1);
+      assert.equal(b.provider.texts.length, 2);
       assert.deepEqual(b.vector("m1"), a.vector("m1"));
     });
   });

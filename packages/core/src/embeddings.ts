@@ -30,7 +30,7 @@ import type { EmbeddingProvider } from "./embedding-providers.js";
 import { PROVIDER_COLD_LOAD_MS } from "./embedding-providers.js";
 export { OpenAIEmbeddingProvider, OllamaEmbeddingProvider, PROVIDER_COLD_LOAD_MS } from "./embedding-providers.js";
 import { ensureVaultDir } from "./vault-root-guard.js";
-import { VectorJournal } from "./vector-journal.js";
+import { isUsable, VectorJournal } from "./vector-journal.js";
 import { copyVaultDb, localVectorDb, moveAside, vectorDbPath, vectorsShared, VectorStore } from "./vector-store.js";
 export type { EmbeddingProvider, EmbedWithMeta } from "./embedding-providers.js";
 
@@ -106,8 +106,7 @@ export interface EmbeddingRuntimeHealth {
     last_error_at: string | null;
     /** The journals in the shared folder, and why the last exchange with them failed. */
     share?: ReturnType<VectorJournal["health"]> & {
-      /** Vectors since the start: from the journals of other machines, and made here. */
-      taken: number;
+      /** Vectors made here since the start. */
       embedded: number;
     };
   };
@@ -132,6 +131,9 @@ const BATCH_SIZE = 50;
 /** Pause before a failed write to the vector database is tried again. */
 const PERSIST_RETRY_MS = 5_000;
 
+/** How long stop() waits for the shared folder. */
+const STOP_WAIT_MS = 5_000;
+
 export class EmbeddingIndex {
   private vectors = new Map<string, Float32Array>();
   /** Set by BASTRA_VECTOR_DB: holds the vectors and their hashes instead of persistPath and the cache file. */
@@ -140,7 +142,7 @@ export class EmbeddingIndex {
   private readonly localDb: string | null;
   /** Set by BASTRA_VECTOR_SHARE: the vectors of the other machines, and the way of ours to them. */
   private readonly journal: VectorJournal | null;
-  private readonly since = { taken: 0, embedded: 0 };
+  private embedded = 0;
   private detach?: () => void;
   private pendingQueue: Set<string> = new Set();
   private processing = false;
@@ -246,14 +248,15 @@ export class EmbeddingIndex {
       this.persistTimer = null;
     }
     if (hadPending) {
-      try {
-        await this.persist();
-      } catch (err) {
-        console.error(`[bastra.embeddings] final persist failed: ${(err as Error).message}`);
-      }
+      this.persisting = this.persist().catch((err: Error) =>
+        console.error(`[bastra.embeddings] final persist failed: ${err.message}`)
+      );
     }
-    // Closing the store ends the right to write the journal, so a write under way comes first.
-    if (this.journal) await this.persisting;
+    // Closing the store ends the right to write the journal, so a write under way comes first. But a file server that
+    // is gone can hold it for minutes: the local database has the vectors, the journal gets them after the next start.
+    const patience = new Promise((r) => setTimeout(r, STOP_WAIT_MS).unref());
+    if (this.journal) await Promise.race([this.persisting, patience]);
+    else if (hadPending) await this.persisting;
     await this.store
       ?.close()
       .catch((err: unknown) => console.error("[bastra.embeddings] vector database close error:", err));
@@ -515,32 +518,32 @@ export class EmbeddingIndex {
     const taken = items.filter(({ hash }) => found.has(hash));
     if (taken.length === 0) return items;
     for (const item of taken) this.keep(item, found.get(item.hash)!);
-    this.since.taken += taken.length;
     this.schedulePersist();
     this.notifyEmbedded(taken);
     return items.filter(({ hash }) => !found.has(hash));
   }
 
-  /** Embeds one text that another machine has embedded too: is it the same model? */
+  /** Embeds texts that another machine has embedded too: is it the same model? The lowest agreement counts. */
   private async compare(
     theirs: ReadonlyMap<string, Float32Array>,
     items: { id: string; hash: string }[]
   ): Promise<number | null> {
-    for (const { id, hash } of items) {
-      const vector = theirs.get(hash);
-      const memory = this.vault.get(id);
-      if (!vector || !memory || hashEmbedContent(memory) !== hash) continue;
-      try {
-        const [ours] = await this.provider.embed([buildEmbedText(memory)]);
-        this.markProviderOk();
-        return cosine(ours, vector);
-      } catch (err) {
-        this.markProviderError(err);
-        console.error("[bastra.embeddings] a journal could not be checked:", err);
-        return null;
-      }
+    const memories = items.flatMap(({ id, hash }) => {
+      const memory = theirs.has(hash) ? this.vault.get(id) : undefined;
+      return memory && hashEmbedContent(memory) === hash ? [{ hash, memory }] : [];
+    });
+    if (memories.length === 0) return null;
+    try {
+      const ours = await this.provider.embed(memories.map(({ memory }) => buildEmbedText(memory)));
+      this.markProviderOk();
+      // A bad answer of the model here says nothing about the other machine.
+      if (!memories.every((_, n) => isUsable(ours[n], this.provider.dim))) return null;
+      return Math.min(...memories.map(({ hash }, n) => cosine(ours[n], theirs.get(hash)!)));
+    } catch (err) {
+      this.markProviderError(err);
+      console.error("[bastra.embeddings] a journal could not be checked:", err);
+      return null;
     }
-    return null;
   }
 
   /**
@@ -678,7 +681,7 @@ export class EmbeddingIndex {
         rows: this.store?.rows() ?? this.jsonRows,
         last_error: this.storeError?.message ?? null,
         last_error_at: this.storeError?.at ?? null,
-        ...(this.journal ? { share: { ...this.since, ...this.journal.health() } } : {}),
+        ...(this.journal ? { share: { embedded: this.embedded, ...this.journal.health() } } : {}),
       },
     };
   }
@@ -764,7 +767,7 @@ export class EmbeddingIndex {
           try {
             const vectors = await this.provider.embed(texts);
             this.markProviderOk();
-            this.since.embedded += toEmbed.length;
+            this.embedded += toEmbed.length;
             for (let i = 0; i < toEmbed.length; i++) {
               this.keep(toEmbed[i], vectors[i]);
             }

@@ -15,8 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   vector database in the data directory of each machine, and
   `BASTRA_VECTOR_SHARE=1` lets the machines exchange vectors through
   append-only journals in `<vault>/.bastra/vector-journal/`, so a machine takes
-  over what another one has embedded. One text of each journal is embedded again
-  to check that the same model made it, and `/health` says when nothing in a
+  over what another one has embedded. Two texts of each journal are embedded
+  again to check that the same model made it, and `/health` says when nothing in a
   journal fits. With either, a vault folder that is gone no longer empties the
   index or holds up the daemon. Off by default.
 - Drafts: `BASTRA_DRAFT_PROMOTE_PROBE=0` skips the dry-run promotion pass while
