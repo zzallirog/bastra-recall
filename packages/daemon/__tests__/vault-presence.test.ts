@@ -10,7 +10,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,6 +40,31 @@ test("missingVaultReason: a directory is fine, a missing path and a file are nam
     writeFileSync(join(s.dir, "file"), "");
     assert.match(missingVaultReason(join(s.dir, "file"))!, /not a directory/);
   } finally {
+    s.cleanup();
+  }
+});
+
+test("missingVaultReason: with local vectors it never waits for the folder and names it on the next call", async () => {
+  const s = scratch();
+  const vault = join(s.dir, "vault");
+  process.env.BASTRA_VECTOR_DB = "local";
+  const until = async (expected: RegExp | null) => {
+    for (const end = Date.now() + 5_000; Date.now() < end; await new Promise((r) => setTimeout(r, 10))) {
+      const reason = missingVaultReason(vault);
+      if (expected === null ? reason === null : expected.test(reason ?? "")) return;
+    }
+    assert.fail(`not ${expected} within 5 s`);
+  };
+  try {
+    mkdirSync(vault);
+    assert.equal(missingVaultReason(vault), null);
+    renameSync(vault, `${vault}.away`);
+    assert.equal(missingVaultReason(vault), null, "the last known answer, not a look at the folder");
+    await until(/is missing now/);
+    renameSync(`${vault}.away`, vault);
+    await until(null);
+  } finally {
+    delete process.env.BASTRA_VECTOR_DB;
     s.cleanup();
   }
 });

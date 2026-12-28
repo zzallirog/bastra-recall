@@ -20,13 +20,50 @@
  * that is not mounted — and no writer recreates it, so the signal stays. A root
  * found present here is recorded, which covers a drive mounted after the start.
  */
-import { statSync } from "node:fs";
-import { noteVaultRootPresent, vaultRootFirstSeen } from "@bastra-recall/core";
+import { statSync, type Stats } from "node:fs";
+import { stat } from "node:fs/promises";
+import { noteVaultRootPresent, vaultRootFirstSeen, vectorsLocal } from "@bastra-recall/core";
+
+/** A share answers within this time, or counts as gone until it does. */
+const ANSWER_MS = 2_000;
+const known = new Map<string, { reason: string | null; askedAt: number | null }>();
 
 export function missingVaultReason(vaultPath: string | undefined | null): string | null {
   if (!vaultPath) return null;
+  return vectorsLocal() ? lastKnownReason(vaultPath) : reasonFor(vaultPath, () => statSync(vaultPath));
+}
+
+/**
+ * For a vault in a shared folder: a server that is gone holds one `stat` for many seconds, and a synchronous one
+ * would hold every client of the daemon. So each call answers with the last result and asks again beside it.
+ */
+function lastKnownReason(vaultPath: string): string | null {
+  let last = known.get(vaultPath);
+  if (!last) {
+    last = { reason: reasonFor(vaultPath, () => statSync(vaultPath)), askedAt: null };
+    known.set(vaultPath, last);
+  } else if (last.askedAt === null) {
+    const asked = last;
+    asked.askedAt = Date.now();
+    const settle = (result: () => Stats) => {
+      asked.reason = reasonFor(vaultPath, result);
+      asked.askedAt = null;
+    };
+    void stat(vaultPath).then(
+      (found) => settle(() => found),
+      (err: unknown) =>
+        settle(() => {
+          throw err;
+        })
+    );
+  }
+  if (last.askedAt === null || Date.now() - last.askedAt < ANSWER_MS) return last.reason;
+  return `the vault path ${vaultPath} does not answer — the server or the network behind it is most likely down`;
+}
+
+function reasonFor(vaultPath: string, look: () => Stats): string | null {
   try {
-    if (!statSync(vaultPath).isDirectory()) return `the vault path ${vaultPath} is not a directory`;
+    if (!look().isDirectory()) return `the vault path ${vaultPath} is not a directory`;
     noteVaultRootPresent(vaultPath);
     return null;
   } catch {
