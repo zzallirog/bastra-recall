@@ -146,6 +146,8 @@ export class EmbeddingIndex {
   private jsonRows = 0;
   private storeError: { message: string; at: string } | null = null;
   private embedListeners = new Set<EmbedListener>();
+  /** With a journal: the text of a memory the provider works on. */
+  private readonly underWay = new Map<string, string>();
   /** Anzahl gerade laufender Provider-Calls (Semaphore-Counter). */
   private inFlight = 0;
   /** Content-Hash-Cache — skipt Re-Embed bei unverändertem Content. */
@@ -505,11 +507,7 @@ export class EmbeddingIndex {
     const found = await this.journal.take(new Set(items.map(({ hash }) => hash))).finally(() => (this.inFlight -= 1));
     const taken = items.filter(({ hash }) => found.has(hash));
     if (taken.length === 0) return items;
-    for (const { id, hash } of taken) {
-      if (!this.vault.get(id)) continue; // removed meanwhile
-      this.vectors.set(id, found.get(hash)!);
-      this.cache.set(id, hash);
-    }
+    for (const item of taken) this.keep(item, found.get(item.hash)!);
     this.schedulePersist();
     this.notifyEmbedded(taken);
     return items.filter(({ hash }) => !found.has(hash));
@@ -526,12 +524,35 @@ export class EmbeddingIndex {
       return memory ? [{ id, hash: hashEmbedContent(memory) }] : [];
     });
     this.pendingQueue.clear();
-    const isCurrent = ({ id, hash }: { id: string; hash: string }) =>
-      this.cache.isFresh(id, hash) && this.vectors.has(id);
-    this.notifyEmbedded(waiting.filter(isCurrent));
-    const rest = await this.takeShared(waiting.filter((item) => !isCurrent(item)));
+    this.notifyEmbedded(waiting.filter((item) => this.isCurrent(item)));
+    const rest = await this.takeShared(waiting.filter((item) => !this.isCurrent(item)));
     const order = rest.map(({ id }) => ({ id, at: Math.random() })).sort((a, b) => a.at - b.at);
     for (const { id } of order) this.pendingQueue.add(id);
+  }
+
+  /**
+   * With a journal several texts of one memory can be on their way at once, and the last one to arrive need not be
+   * the last one written. So a vector counts only while the memory still has the text it was made of.
+   */
+  private keep({ id, hash }: { id: string; hash: string }, vector: Float32Array): void {
+    const memory = this.journal ? this.vault.get(id) : undefined;
+    if (this.journal && (!memory || hashEmbedContent(memory) !== hash)) return;
+    this.vectors.set(id, vector);
+    this.cache.set(id, hash);
+  }
+
+  private isCurrent({ id, hash }: { id: string; hash: string }): boolean {
+    return this.cache.isFresh(id, hash) && this.vectors.has(id);
+  }
+
+  /**
+   * A save and the watcher both report one change, and the second report can come in while the journals are read.
+   * It does not send the text again.
+   */
+  private notUnderWay<T extends { id: string; hash: string }>(items: T[]): T[] {
+    const fresh = items.filter((item) => this.underWay.get(item.id) !== item.hash && !this.isCurrent(item));
+    for (const { id, hash } of fresh) this.underWay.set(id, hash);
+    return fresh;
   }
 
   private notifyEmbedded(items: { id: string }[]): void {
@@ -695,7 +716,7 @@ export class EmbeddingIndex {
           // re-embedded haben.
           this.notifyEmbedded(skipped);
         }
-        if (this.journal) toEmbed = await this.takeShared(toEmbed);
+        if (this.journal) toEmbed = this.notUnderWay(await this.takeShared(toEmbed));
         if (toEmbed.length === 0) continue;
 
         const texts = toEmbed.map(({ m }) => buildEmbedText(m));
@@ -714,8 +735,7 @@ export class EmbeddingIndex {
             const vectors = await this.provider.embed(texts);
             this.markProviderOk();
             for (let i = 0; i < toEmbed.length; i++) {
-              this.vectors.set(toEmbed[i].id, vectors[i]);
-              this.cache.set(toEmbed[i].id, toEmbed[i].hash);
+              this.keep(toEmbed[i], vectors[i]);
             }
             this.schedulePersist();
             this.saveCache();
@@ -730,6 +750,7 @@ export class EmbeddingIndex {
             aborted = true;
           } finally {
             this.inFlight--;
+            for (const { id, hash } of toEmbed) if (this.underWay.get(id) === hash) this.underWay.delete(id);
           }
         })();
         inFlightBatches.add(batchPromise);

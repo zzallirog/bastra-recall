@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { Vault } from "../src/vault.js";
-import { hashEmbedContent } from "../src/embed-cache.js";
+import { hashEmbedContent, type EmbedCache } from "../src/embed-cache.js";
 import { EmbeddingIndex, type EmbeddingProvider } from "../src/embeddings.js";
 import { VectorJournal } from "../src/vector-journal.js";
 import { copyVectors, localVectorDb, type VectorStore } from "../src/vector-store.js";
@@ -94,6 +94,11 @@ class Machine {
   vector(id: string): Float32Array | undefined {
     return this.index.snapshot().get(id);
   }
+}
+
+/** A private part of an index, to slow it down or to look at it. */
+function inside<T>(index: EmbeddingIndex, name: "store" | "journal" | "cache"): T {
+  return Reflect.get(index, name) as T;
 }
 
 interface Fixture {
@@ -186,7 +191,7 @@ describe("vector-share", { concurrency: true }, () => {
       const a = await f.machine("a").start();
       await waitFor(async () => (await f.lines()) === 3, "first lines");
       // Held in the store: the journal has not been asked yet when stop() comes.
-      const store = (a.index as unknown as { store: VectorStore }).store;
+      const store = inside<VectorStore>(a.index, "store");
       const save = store.save.bind(store);
       let saving = false;
       store.save = async (...args) => {
@@ -199,6 +204,40 @@ describe("vector-share", { concurrency: true }, () => {
       await waitFor(() => saving, "write under way");
       await a.index.stop();
       assert.equal(await f.lines(), 4);
+    });
+  });
+
+  test("a change reported again while the journals are read is embedded once, a change back is not lost", async () => {
+    await withShare(1, async (f) => {
+      const a = await f.machine("a").start();
+      const later = <T>(ms: number, value: T) => new Promise<T>((r) => setTimeout(() => r(value), ms));
+      let work = 0;
+      const embed = a.provider.embed.bind(a.provider);
+      a.provider.embed = async (texts) => later(work, await embed(texts));
+      const journal = inside<VectorJournal>(a.index, "journal");
+      const take = journal.take.bind(journal);
+      journal.take = async (hashes) => later(100, await take(hashes));
+      const file = path.join(f.root, "m0.md");
+      const report = async (title: string, pause: number) => {
+        await writeFile(file, memoryMd("m0", title));
+        await a.vault.reindexFile(file);
+        await later(pause, undefined);
+      };
+      // The first call to the model ends while the second report waits for the journals, or after that.
+      for (work of [50, 300]) {
+        const before = a.provider.texts.length;
+        for (let n = 0; n < 2; n++) await report(`once ${work}`, 40);
+        await a.quiet();
+        assert.equal(a.provider.texts.length, before + 1, `a call of ${work} ms`);
+      }
+      // Each one is taken up while the one before is with the model.
+      for (const [title, pause] of [["two", 40] as const, ["three", 100] as const, ["two", 0] as const]) {
+        await report(title, pause);
+      }
+      await a.quiet();
+      const now = hashEmbedContent(a.vault.get("m0")!);
+      const kept = inside<EmbedCache>(a.index, "cache").get("m0")?.hash;
+      assert.equal(kept, now, "the vector is the one of the text");
     });
   });
 
