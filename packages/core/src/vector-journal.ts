@@ -224,7 +224,10 @@ export class VectorJournal {
 
   /** A line can be whole and its vector still of no use: NaN from another machine would spoil the ranking here. */
   private usable(vector: Float32Array): boolean {
-    return vector.length === this.model.dim && vector.every(Number.isFinite);
+    // One NaN or Infinity makes the sum one too; far faster than asking for each number.
+    let sum = 0;
+    for (const value of vector) sum += value;
+    return vector.length === this.model.dim && Number.isFinite(sum);
   }
 
   private accept(hash: string, vector: Float32Array, found?: Vectors): void {
