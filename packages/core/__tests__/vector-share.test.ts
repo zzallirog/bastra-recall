@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
+import { crc32 } from "node:zlib";
 import * as path from "node:path";
 import { Vault } from "../src/vault.js";
 import { hashEmbedContent, type EmbedCache } from "../src/embed-cache.js";
@@ -273,6 +274,27 @@ describe("vector-share", { concurrency: true }, () => {
       assert.deepEqual([...found.keys()].sort(), [HASHES[0], HASHES[2]]);
       assert.deepEqual(found.get(HASHES[2]), vectorsOf(0, 3).get(HASHES[2]));
       assert.equal(reader.health().last_error, null);
+    });
+  });
+
+  test("a whole line with a vector of another length or without numbers is not used and not written", async () => {
+    await withShare(1, async (f) => {
+      const a = journalOf(f, "a");
+      const bad = [new Float32Array(3), new Float32Array(5), new Float32Array([1, NaN, 1, 1])];
+      await a.publish(new Map(bad.map((vector, n) => [HASHES[n], vector])), false);
+      assert.deepEqual(await f.journals(), []);
+      const lineOf = (hash: string, vector: Float32Array) => {
+        const body = `${hash} mock-a/4 ${Buffer.from(vector.buffer).toString("base64")}`;
+        return `${crc32(body).toString(16).padStart(8, "0")} ${body}\n`;
+      };
+      const lines = [...bad, new Float32Array([1, 2, 3, 4])].map((vector, n) => lineOf(HASHES[n], vector));
+      await mkdir(f.dir, { recursive: true });
+      await writeFile(path.join(f.dir, "0000000000000000.1.log"), lines.join(""));
+      const wanted = new Set(HASHES.slice(0, 4));
+      assert.deepEqual([...(await a.take(wanted)).keys()], [HASHES[3]]);
+      assert.deepEqual([...(await a.take(wanted)).keys()], [HASHES[3]], "also by its place in the file");
+      await a.publish(vectorsOf(0, 1), false);
+      assert.equal((await f.journals()).length, 2, "and does not keep the good one of the same text out");
     });
   });
 

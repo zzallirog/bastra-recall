@@ -46,7 +46,9 @@ function writerOf(name: string): string {
 
 export class VectorJournal {
   private readonly dir: string;
-  private readonly model: Buffer;
+  /** The model as it stands in a line. */
+  private readonly label: Buffer;
+  private readonly lineLength: number;
   private readonly files = new Map<string, Journal>();
   private writer: string | null = null;
   /** The end of our file after our last append; null when that is not known. */
@@ -58,10 +60,11 @@ export class VectorJournal {
     private readonly vaultRoot: string,
     /** A local file with the random name of this installation as a writer. */
     private readonly writerFile: string,
-    model: { id: string; dim: number }
+    private readonly model: { id: string; dim: number }
   ) {
     this.dir = path.join(vaultRoot, ".bastra", "vector-journal");
-    this.model = Buffer.from(` ${encodeURIComponent(model.id)}/${model.dim} `);
+    this.label = Buffer.from(` ${encodeURIComponent(model.id)}/${model.dim} `);
+    this.lineLength = MODEL_AT + this.label.length + 4 * Math.ceil((4 * model.dim) / 3);
   }
 
   /** The vectors any machine has written for these content hashes. */
@@ -92,7 +95,9 @@ export class VectorJournal {
         const number = complete && this.wasteful(newest, live) ? Math.max(newest + 1, Date.now()) : newest;
         const own = `${this.writer}.${number || Date.now()}.log`;
         const held = [...this.files].filter(([name]) => name === own || writerOf(name) !== this.writer);
-        const missing = [...live].filter(([hash]) => !held.some(([, journal]) => journal.records.has(hash)));
+        const missing = [...live].filter(
+          ([hash, vector]) => !held.some(([, journal]) => journal.records.has(hash)) && this.usable(vector)
+        );
         if (missing.length > 0) await this.append(own, missing);
         // Only now: until here a reader finds every record in the old file.
         for (const name of [...this.files.keys()]) {
@@ -150,7 +155,7 @@ export class VectorJournal {
     for (const name of [...this.files.keys()]) if (!names.includes(name)) this.files.delete(name);
     for (const name of names) {
       await this.readNew(name, (hash, vector) => {
-        if (wanted?.has(hash)) found?.set(hash, vector());
+        if (wanted?.has(hash)) this.accept(hash, vector(), found);
       }).catch((err: NodeJS.ErrnoException) => {
         // ENOENT: its writer has just replaced it.
         if (err.code === "ENOENT") this.files.delete(name);
@@ -202,7 +207,7 @@ export class VectorJournal {
         const { at, length } = journal.records.get(hash)!;
         const line = Buffer.alloc(length);
         await handle.read(line, 0, length, at);
-        if (this.hashOf(line) === hash) found.set(hash, this.vectorOf(line));
+        if (this.hashOf(line) === hash) this.accept(hash, this.vectorOf(line), found);
       }
     } finally {
       await handle.close();
@@ -211,14 +216,23 @@ export class VectorJournal {
 
   /** The content hash of an undamaged line of our model. */
   private hashOf(line: Buffer): string | null {
-    if (line.length <= MODEL_AT + this.model.length) return null;
+    if (line.length !== this.lineLength) return null;
     if (parseInt(line.toString("latin1", 0, 8), 16) !== crc32(line.subarray(HASH_AT))) return null;
     const hash = line.toString("latin1", HASH_AT, MODEL_AT);
-    return HASH.test(hash) && line.subarray(MODEL_AT, MODEL_AT + this.model.length).equals(this.model) ? hash : null;
+    return HASH.test(hash) && line.subarray(MODEL_AT, MODEL_AT + this.label.length).equals(this.label) ? hash : null;
+  }
+
+  /** A line can be whole and its vector still of no use: NaN from another machine would spoil the ranking here. */
+  private usable(vector: Float32Array): boolean {
+    return vector.length === this.model.dim && vector.every(Number.isFinite);
+  }
+
+  private accept(hash: string, vector: Float32Array, found?: Vectors): void {
+    if (this.usable(vector)) found?.set(hash, vector);
   }
 
   private vectorOf(line: Buffer): Float32Array {
-    const bytes = Buffer.from(line.toString("latin1", MODEL_AT + this.model.length), "base64");
+    const bytes = Buffer.from(line.toString("latin1", MODEL_AT + this.label.length), "base64");
     return new Float32Array(new Uint8Array(bytes).buffer);
   }
 
@@ -261,7 +275,7 @@ export class VectorJournal {
       let text = (await handle.stat()).size > (this.files.get(name)?.end ?? 0) ? "\n" : "";
       for (const [hash, vector] of entries) {
         const bytes = Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength);
-        const body = `${hash}${this.model.toString("latin1")}${bytes.toString("base64")}`;
+        const body = `${hash}${this.label.toString("latin1")}${bytes.toString("base64")}`;
         text += `${crc32(body).toString(16).padStart(8, "0")} ${body}\n`;
         if (text.length < CHUNK) continue;
         await handle.appendFile(text);
